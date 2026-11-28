@@ -42,13 +42,13 @@ SRM_CHM[SRM_CHM < 0] <- 0
 SRG_CHM[SRG_CHM < 0] <- 0
 
 #save outputs
-writeRaster(SRM_DTM, "./Data/ScriptOutputs/SRM_DTM.tif", overwrite = TRUE)
-writeRaster(SRM_DSM, "./Data/ScriptOutputs/SRM_DSM.tif", overwrite = TRUE)
-writeRaster(SRM_CHM, "./Data/ScriptOutputs/SRM_CHM.tif", overwrite = TRUE)
+writeRaster(SRM_DTM, "./Data/ScriptOutputs/LidarProducts/SRM_DTM.tif", overwrite = TRUE)
+writeRaster(SRM_DSM, "./Data/ScriptOutputs/LidarProducts/SRM_DSM.tif", overwrite = TRUE)
+writeRaster(SRM_CHM, "./Data/ScriptOutputs/LidarProducts/SRM_CHM.tif", overwrite = TRUE)
 
-writeRaster(SRG_DTM, "./Data/ScriptOutputs/SRG_DTM.tif", overwrite = TRUE)
-writeRaster(SRG_DSM, "./Data/ScriptOutputs/SRG_DSM.tif", overwrite = TRUE)
-writeRaster(SRG_CHM, "./Data/ScriptOutputs/SRG_CHM.tif", overwrite = TRUE)
+writeRaster(SRG_DTM, "./Data/ScriptOutputs/LidarProducts/SRG_DTM.tif", overwrite = TRUE)
+writeRaster(SRG_DSM, "./Data/ScriptOutputs/LidarProducts/SRG_DSM.tif", overwrite = TRUE)
+writeRaster(SRG_CHM, "./Data/ScriptOutputs/LidarProducts/SRG_CHM.tif", overwrite = TRUE)
 
 #===============================================================================
 #compute topographic wetness index (TWI) from the DTMs
@@ -77,29 +77,31 @@ SRM_TWI <- calc_twi(SRM_DTM, twi_res = 1)
 SRG_TWI <- calc_twi(SRG_DTM, twi_res = 1)
 
 #save outputs
-writeRaster(SRM_TWI, "./Data/ScriptOutputs/SRM_TWI.tif", overwrite = TRUE)
-writeRaster(SRG_TWI, "./Data/ScriptOutputs/SRG_TWI.tif", overwrite = TRUE)
+writeRaster(SRM_TWI, "./Data/ScriptOutputs/LidarProducts/SRM_TWI.tif", overwrite = TRUE)
+writeRaster(SRG_TWI, "./Data/ScriptOutputs/LidarProducts/SRG_TWI.tif", overwrite = TRUE)
 
 #===============================================================================
+#ISSUE WITH NIR BAND- DO NOT USE NDVI!!
+
 #create NDVI layers
 
-#short function to calc NDVI
-calc_ndvi <- function(path) {
-  img <- rast(path)
-  red <- img[[1]]
-  nir <- img[[4]]
-  
-  ndvi <- (nir - red) / (nir + red)
-  
-  #set -inf cells to NA to keep raster clean
-  ndvi[is.infinite(ndvi)] <- NA
-  names(ndvi) <- "NDVI"
-  ndvi
-}
-
-#apply NDVI function
-SRM_NDVI <- calc_ndvi("./Data/SRM_spat/result.tif")
-SRG_NDVI <- calc_ndvi("./Data/SRG_spat/result.tif")
+# #short function to calc NDVI
+# calc_ndvi <- function(path) {
+#   img <- rast(path)
+#   red <- img[[1]]
+#   nir <- img[[4]]
+#   
+#   ndvi <- (nir - red) / (nir + red)
+#   
+#   #set -inf cells to NA to keep raster clean
+#   ndvi[is.infinite(ndvi)] <- NA
+#   names(ndvi) <- "NDVI"
+#   ndvi
+# }
+# 
+# #apply NDVI function
+# SRM_NDVI <- calc_ndvi("./Data/SRM_spat/result.tif")
+# SRG_NDVI <- calc_ndvi("./Data/SRG_spat/result.tif")
 
 #===============================================================================
 #classify CHM into three height classes (CHM in meters)
@@ -124,7 +126,7 @@ SRM_CHM_class <- classify_chm(SRM_CHM)
 SRG_CHM_class <- classify_chm(SRG_CHM)
 
 #save outputs
-writeRaster(SRM_CHM_class, "./Data/ScriptOutputs/SRM_CHM_class.tif",
+writeRaster(SRM_CHM_class, "./Data/ScriptOutputs/LidarProducts/SRM_CHM_class.tif",
             overwrite = TRUE, datatype = "INT1U")
-writeRaster(SRG_CHM_class, "./Data/ScriptOutputs/SRG_CHM_class.tif",
+writeRaster(SRG_CHM_class, "./Data/ScriptOutputs/LidarProducts/SRG_CHM_class.tif",
             overwrite = TRUE, datatype = "INT1U")
