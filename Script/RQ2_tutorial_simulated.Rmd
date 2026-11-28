@@ -1,0 +1,353 @@
+---
+title: "RQ2 tutorial: mesquite density and grass cover (simulated data)"
+author: "Maiya Block Ngaybe"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 7, fig.height = 4)
+```
+
+# What this file is for
+
+This is a practice run of RQ2 on **fake data where we know the right answer**.
+Every step matches what we'll do with the real cover maps.
+When Brandon's tree points and Amit/Brandon's classified rasters are ready, swap the simulated inputs for the real ones (last section) and rerun.
+
+The workflow follows the STAT 574E lectures:
+
+| Step here | Lecture it comes from |
+|---|---|
+| Grid cells, neighbors, `W` | *Discrete spatial index* (NY8 example: `poly2nb`, `st_intersects`, row-standardized `W`) |
+| `spautor()` CAR/SAR for a Gaussian response | *Discrete spatial index* (`fit_SAR`, `fit_CAR`) |
+| `glm()` then `spgautor()` for a non-Gaussian response | *Non-Gaussian spatial data* (squirrels: `squirrels_pois`, `squirrels_CAR_pois`) |
+| Comparing with `confint()`, `AIC()`, `loocv()` | Both lectures |
+| Effect plot with `expit(newdata %*% coef(fit, type = "fixed"))` | *Non-Gaussian* (wildfire mortality example) |
+| Beta response alternative | *Non-Gaussian* (wildfire `spglm(..., family = beta)`) |
+
+**RQ2:** As mesquite tree density increases, how does the proportion of grass in the open spaces change, after accounting for site differences and for neighboring cells being alike?
+
+```{r packages}
+library(terra)    # rasters (classified land-cover maps)
+library(sf)       # vector data (grid cells, tree points)
+library(dplyr)    # data wrangling
+library(spdep)    # neighbor lists and Moran's I
+library(spmodel)  # spautor() / spgautor() for areal (grid) data
+expit <- function(x) 1 / (1 + exp(-x))   # same helper as the wildfire slides
+set.seed(574)
+```
+
+# Step 1. Simulate two sites (stand-in for the real data)
+
+You don't need to follow every line here; it only creates fake inputs shaped like the real ones:
+
+- a **tree point layer** (one point per mesquite, with a crown radius), like `lidR` tree detection will give us;
+- a **classified raster** using our training-data codes (`Classvalue`): 1 = woody, 2 = grass, 3 = bare ground, 4 = litter, like the RQ1 random forest map.
+
+The "truth" we build in, on the logit scale: each extra tree in a 5 m × 5 m cell changes the log-odds of grass by **-0.30**, and the mesquite site (SRM) is **-0.80** lower overall.
+There is also a smooth patchy "something else" (soil, microtopography) that density doesn't explain: that's what the spatial random effect is for.
+
+```{r simulate}
+true_b0 <- 0.8; true_b_density <- -0.30; true_b_site <- -0.80
+res_m <- 0.25; size_m <- 60; cell_m <- 5; px_per_cell <- cell_m / res_m
+
+simulate_site <- function(site, n_trees, x0) {
+  # tree locations, a little clumped around random "parent" points
+  parents <- cbind(runif(n_trees %/% 3, 0, size_m), runif(n_trees %/% 3, 0, size_m))
+  idx <- sample(nrow(parents), n_trees, replace = TRUE)
+  xy  <- pmin(pmax(parents[idx, ] + matrix(rnorm(2 * n_trees, 0, 4), ncol = 2), 0.5), size_m - 0.5)
+  trees <- st_as_sf(data.frame(site = site, x = xy[, 1] + x0, y = xy[, 2],
+                               crown_r = runif(n_trees, 0.8, 2.2)),
+                    coords = c("x", "y"), crs = 32612)
+
+  # empty raster for this site (sites are 1 km apart, so they never touch)
+  r <- rast(xmin = x0, xmax = x0 + size_m, ymin = 0, ymax = size_m,
+            resolution = res_m, crs = "EPSG:32612")
+  canopy <- rasterize(vect(st_buffer(trees, trees$crown_r)), r, field = 1, background = 0)
+
+  # trees per 5 m cell, painted back onto every pixel of that cell
+  n_px  <- rasterize(vect(trees), r, fun = "length", background = 0)
+  dens  <- disagg(aggregate(n_px, px_per_cell, sum), px_per_cell)
+
+  # smooth patchy noise (the part density doesn't explain)
+  coarse <- rast(r); res(coarse) <- 10; values(coarse) <- rnorm(ncell(coarse), 0, 0.5)
+  noise  <- resample(coarse, r, method = "bilinear")
+
+  eta   <- true_b0 + true_b_density * dens + true_b_site * (site == "SRM") + noise
+  grass <- eta; values(grass) <- rbinom(ncell(eta), 1, expit(values(eta)))
+  litter <- grass; values(litter) <- rbinom(ncell(grass), 1, 0.3)   # some non-grass ground is litter
+  cls   <- ifel(canopy == 1, 1, ifel(grass == 1, 2, ifel(litter == 1, 4, 3))); names(cls) <- "class"
+  list(trees = trees, cls = cls)
+}
+
+srg <- simulate_site("SRG", n_trees = 60,  x0 = 0)      # grassland: fewer trees
+srm <- simulate_site("SRM", n_trees = 160, x0 = 1000)   # mesquite savanna: more trees
+
+par(mfrow = c(1, 2), mar = c(1, 1, 2, 1))
+plot(srg$cls, col = c("darkgreen", "khaki", "tan4", "grey60"), main = "SRG (simulated)", legend = FALSE, axes = FALSE)
+plot(srm$cls, col = c("darkgreen", "khaki", "tan4", "grey60"), main = "SRM (simulated)", legend = FALSE, axes = FALSE)
+```
+
+Dark green = woody canopy, khaki = grass, brown = bare ground, grey = litter.
+
+# Step 2. Build the grid cells
+
+Like the Central Park squirrel counts, **our counts result from aggregation to an artificial grid**: we choose the cells.
+Cell size is a real decision: too small and most cells have 0 or 1 tree; too big and we have few cells and lose detail.
+Brandon's NDVI semivariogram (the *continuous index* lecture's `esv()`) will guide this.
+
+```{r grid}
+make_cells <- function(s, site) {
+  g <- st_make_grid(st_as_sfc(st_bbox(s$cls)), cellsize = cell_m)
+  st_sf(site = site, cell_id = paste0(site, "_", seq_along(g)), geometry = g)
+}
+cells <- rbind(make_cells(srg, "SRG"), make_cells(srm, "SRM"))
+nrow(cells)   # 144 cells per site
+```
+
+# Step 3. Count trees and pixels in each cell
+
+- `density`: tree points inside the cell;
+- `grass`, `bare`, `litter`, `woody`: pixel counts;
+- `open` = grass + bare + litter: everything that is **not** woody canopy;
+- `nongrass` = bare + litter: the "failures" in the binomial model;
+- `canopy_cover` = woody / all pixels: an alternative predictor that needs no tree detection.
+
+**Group decision:** here litter counts as visible non-grass ground. If we decide instead to drop litter, set `open = grass + bare` and `nongrass = bare`.
+
+**Why `open`?** The drone can't see grass under a crown, so we ask: *of the ground we can see, what fraction is grass?*
+
+```{r counts}
+trees_all <- rbind(srg$trees, srm$trees)
+cells$density <- lengths(st_intersects(cells, trees_all))
+
+count_pixels <- function(s, cells_site) {
+  terra::extract(s$cls, vect(cells_site)) |>
+    group_by(ID) |>
+    summarise(woody = sum(class == 1), grass = sum(class == 2),
+              bare = sum(class == 3), litter = sum(class == 4)) |>
+    mutate(cell_id = cells_site$cell_id[ID]) |>
+    select(-ID)
+}
+px <- rbind(count_pixels(srg, cells[cells$site == "SRG", ]),
+            count_pixels(srm, cells[cells$site == "SRM", ]))
+
+cells <- cells |>
+  left_join(px, by = "cell_id") |>
+  mutate(open = grass + bare + litter,
+         nongrass = bare + litter,
+         canopy_cover = woody / (woody + open),
+         prop_grass = grass / open,
+         site = factor(site, levels = c("SRG", "SRM"))) |>
+  filter(open > 0)      # a cell that is 100% canopy has no visible ground
+
+head(st_drop_geometry(cells))
+```
+
+# Step 4. Exploratory plots
+
+```{r eda, fig.height=3.5}
+par(mfrow = c(1, 2))
+hist(cells$density[cells$site == "SRG"], breaks = 0:15 - 0.5, col = rgb(0, .5, 0, .5),
+     main = "Trees per cell", xlab = "density", ylim = c(0, 80))
+hist(cells$density[cells$site == "SRM"], breaks = 0:15 - 0.5, col = rgb(.6, .3, 0, .5), add = TRUE)
+legend("topright", c("SRG", "SRM"), fill = c(rgb(0, .5, 0, .5), rgb(.6, .3, 0, .5)), bty = "n")
+plot(cells$density, cells$prop_grass, col = ifelse(cells$site == "SRG", "darkgreen", "tan4"),
+     pch = 16, xlab = "trees per cell", ylab = "proportion grass")
+```
+
+```{r map, fig.height=3}
+plot(cells["prop_grass"], main = "Proportion grass (open ground)", border = NA,
+     pal = function(n) hcl.colors(n, "YlGn", rev = TRUE))
+```
+
+> **(1)** Do the two sites' density ranges overlap? If SRG only had 0–1 trees per cell and SRM only had 6+, could we separate the effect of *density* from the effect of *site*?
+>
+> **(2)** On the map, do high- and low-grass cells clump? If so, what does that say about treating cells as independent?
+
+# Step 5. Neighbors and the weights matrix W
+
+From the discrete-index lecture: a neighborhood can be a list (`nb` object), a graph, or a matrix `W`.
+`spautor()` / `spgautor()` build **queen adjacency** (cells sharing an edge or corner) and **row-standardize** it by default, just like `fit_SAR` and `fit_CAR` for NY8.
+
+```{r neighbors, fig.height=3.5}
+nb <- poly2nb(cells, queen = TRUE)
+table(card(nb))                      # interior cells have 8 neighbors, edges 5, corners 3
+par(mar = c(0, 0, 1, 0))
+plot(st_geometry(cells[cells$site == "SRG", ]), border = "grey80", main = "Neighbor graph (SRG)")
+plot(nb, st_coordinates(st_centroid(st_geometry(cells))), add = TRUE, col = "steelblue",
+     points = FALSE)
+```
+
+Cells at SRG and SRM never share a border (the sites are 1 km apart here, and far apart in reality), so `W` is **block diagonal**: no neighbors across sites.
+
+> **(3)** Edge cells have fewer neighbors than interior cells. The SAR slides warned this "can get weird when neighborhood sizes vary a lot." Is that a big concern for a regular grid?
+
+# Step 6. The model ladder (mirrors the squirrel example)
+
+Henry fit four models to the squirrel counts: `lm` → `spautor` CAR → Poisson `glm` → `spgautor` CAR Poisson, then asked which aspect mattered most: **the response distribution or the spatial dependence?**
+We do the same, with a binomial response.
+
+## 6a. Gaussian, non-spatial: `lm` on the proportion
+
+```{r lm}
+f_prop <- prop_grass ~ density + site
+fit_lm <- splm(f_prop, data = cells, spcov_type = "none")   # same as lm(), but works with loocv()
+confint(fit_lm)
+range(fitted(fit_lm))
+```
+
+> **(4)** Like the squirrel `lm` that simulated negative counts: could this model predict grass proportions below 0 or above 1 for a cell with many trees? Why is that a problem?
+
+## 6b. Gaussian + CAR: `spautor()`
+
+```{r spautor}
+fit_car_gauss <- spautor(f_prop, data = cells, spcov_type = "car", partition_factor = ~ site)
+confint(fit_car_gauss)
+```
+
+## 6c. Binomial, non-spatial: `glm()`
+
+The response is "grass pixels out of open pixels", so the binomial family with a logit link fits it.
+`cbind(grass, nongrass)` is successes and failures; cells with more visible ground carry more information.
+
+```{r glm}
+f_bin <- cbind(grass, nongrass) ~ density + site
+fit_glm <- spglm(f_bin, data = cells, family = binomial, spcov_type = "none")  # = glm(), works with loocv()
+confint(fit_glm)
+```
+
+Check for leftover spatial pattern in the residuals:
+
+```{r moran}
+lw <- nb2listw(nb, style = "W")
+moran.test(residuals(glm(f_bin, family = binomial, data = cells), type = "pearson"), lw)
+```
+
+## 6d. Binomial + CAR / SAR: `spgautor()`
+
+The model from our proposal:
+
+$$Y_i \sim \text{Binomial}(n_i, p_i), \qquad \text{logit}(p_i) = \beta_0 + \beta_1\,\text{density}_i + \beta_2\,\text{site}_i + e_i, \qquad \boldsymbol e \sim N(\mathbf 0, \boldsymbol\Sigma_{\text{CAR or SAR}})$$
+
+Two arguments beyond the slides:
+
+- `partition_factor = ~ site`: no spatial correlation between cells at different sites.
+- Site is a **fixed effect** (in the formula), not `random = ~ (1 | site)`: with only 2 sites, a random-effect variance can't be estimated reliably.
+
+```{r spgautor}
+fit_car <- spgautor(f_bin, data = cells, family = binomial, spcov_type = "car",
+                    partition_factor = ~ site)
+fit_sar <- spgautor(f_bin, data = cells, family = binomial, spcov_type = "sar",
+                    partition_factor = ~ site)
+summary(fit_car)
+coef(fit_car, type = "spcov")
+coef(fit_sar, type = "spcov")
+```
+
+`de` is like a partial sill (variance of the spatial effect); `range` is ρ, the strength of neighbor dependence.
+
+> **(5)** The CAR lecture showed that with a row-standardized `W`, ρ_CAR must be below 1 (ZVH p. 160). If an estimated ρ lands right at 1, what does that suggest about how strongly neighboring cells depend on each other, and why might it make the intercept and site coefficients hard to pin down?
+
+# Step 7. Compare the models
+
+```{r compare}
+cmp <- rbind(
+  "lm"           = confint(fit_lm)["density", ],
+  "CAR Gaussian" = confint(fit_car_gauss)["density", ],
+  "glm binomial" = confint(fit_glm)["density", ],
+  "CAR binomial" = confint(fit_car)["density", ],
+  "SAR binomial" = confint(fit_sar)["density", ]
+)
+round(cmp, 3)
+c(truth_logit_scale = true_b_density)
+```
+
+As in the squirrel slides: **only models with the same link are directly comparable.**
+`lm` and Gaussian CAR are on the proportion scale; the three binomial models are on the logit scale.
+
+```{r aic-loocv}
+AIC(fit_glm, fit_car, fit_sar)
+t(sapply(list("glm" = fit_glm, "CAR" = fit_car, "SAR" = fit_sar),
+         function(x) loocv(x)[, 1:3]))
+```
+
+> **(6)** Which binomial model has the widest interval for `density`? Why does accounting for spatial dependence make us *less* certain?
+>
+> **(7)** Did the interval from the spatial binomial model(s) capture the true value of -0.30? Did the non-spatial `glm`?
+>
+> **(8)** Which model aspect was most critical here: response distribution, or spatial dependence?
+
+**Watch the site coefficient.** In the spatial binomial fits, `density` stays precise, but the intervals for the intercept and `siteSRM` become very wide.
+The CAR ρ sits at its upper limit (about 1), so the spatial effect is so strong and smooth that each site's random effect can drift up or down as a whole.
+That soaks up the overall difference between sites: the data can't tell "SRM is lower overall" apart from "SRM's spatial effect happens to sit low."
+This is a version of the **spatial confounding** issue from the Week 15 reading ("Adding spatially-correlated errors can mess up the fixed effect you love").
+For our report, that means: interpret the **density** effect (identified within sites), and treat the site difference cautiously or describe it with simple site-level summaries.
+Check whether this happens with the real data too; it's a good question for Henry.
+
+# Step 8. Interpret in plain language
+
+Exponentiating a logit coefficient (and its CI) gives an **odds ratio**, just as the squirrel slides exponentiated Poisson coefficients into multiplicative effects.
+
+```{r interpret}
+best <- fit_car                 # replace with whichever model you trust most
+or <- exp(cbind(estimate = coef(best), confint(best)))
+round(or, 3)
+```
+
+Report template:
+
+> *Each additional mesquite tree per 25 m² cell multiplied the odds that visible ground was grass by `r round(or["density", 1], 2)` (95% CI `r round(or["density", 2], 2)`–`r round(or["density", 3], 2)`), after accounting for site and spatial correlation between neighboring cells.*
+
+A plot is easier to read than an odds ratio (the wildfire slides' advice). This uses the same `expit(newdata %*% coef(fit, type = "fixed"))` approach, which shows a typical cell with its spatial random effect at 0:
+
+```{r effectplot, fig.height=3.5}
+d <- 0:12
+X_srg <- cbind(1, d, 0); X_srm <- cbind(1, d, 1)
+b <- coef(best, type = "fixed")
+plot(d, expit(X_srg %*% b), type = "l", lwd = 3, col = "darkgreen", ylim = c(0, 1),
+     xlab = "trees per 5 m cell", ylab = "predicted proportion grass", main = "Grass vs. mesquite density")
+lines(d, expit(X_srm %*% b), lwd = 3, col = "tan4")
+points(cells$density, cells$prop_grass, pch = 16, cex = 0.5,
+       col = ifelse(cells$site == "SRG", "darkgreen", "tan4"))
+legend("topright", c("SRG", "SRM"), col = c("darkgreen", "tan4"), lwd = 3, bty = "n")
+```
+
+> **(9)** On the logit scale the effect of density is a straight line. Why do the curves look curved here, and why is the drop per tree not the same at 1 tree vs. 10 trees?
+
+# Step 9. Robustness checks for the report
+
+Each is a small edit to the code above:
+
+1. **Cell size:** set `cell_m <- 3` or `10` in Step 1 and rerun. Do conclusions hold?
+2. **Predictor:** use `canopy_cover` instead of tree count (`cbind(grass, nongrass) ~ canopy_cover + site`). It's less sensitive to merged crowns at SRM, and it's our fallback if tree points aren't ready.
+3. **Does the slope differ by site?** `cbind(grass, nongrass) ~ density * site`.
+4. **Beta response** (wildfire-slide alternative): `spgautor(prop_adj ~ density + site, family = beta, ...)`, after nudging 0s and 1s inward like `pDead_adj`. A useful check if the binomial looks overdispersed.
+5. **Neighbor weights:** the NY8 slides tried distance-based `W` (`W = W_dist, row_st = FALSE`); compare AICs.
+
+
+# Running it on the real data
+
+The real-data version of Steps 2–7 lives in **`R/rq2_real_data.R`**. It was tested on our training shapefiles and on a fake classified raster in WGS 84.
+It handles what's different about our real files:
+
+- **Class codes 1–4** (woody, grass, bare, litter) keyed on `Classvalue`, because class *names* are spelled differently across files.
+- **WGS 84 (degrees)** → aggregated to 25 cm with the modal class, then projected to **UTM 12N (meters)** with nearest-neighbor so class codes stay whole numbers.
+- **~1.4 cm imagery** → aggregation first, so each 5 m cell has ~400 pixels instead of ~125,000.
+- **Missing `.shx` files** in two training shapefiles → `SHAPE_RESTORE_SHX = YES` rebuilds them.
+- **Litter** → `litter_as_nongrass = TRUE` by default; set `FALSE` if the group decides otherwise.
+- **No tree points yet** → `fit_rq2(cells, predictor = "canopy_cover")` uses canopy cover from the map; switch to `"density"` once tree points exist.
+
+```{r real, eval=FALSE}
+source(here::here("R", "rq2_real_data.R"))
+srg <- prep_site("data/SRG_classified.tif", "SRG")   # single-band class-code GeoTIFF from RQ1
+srm <- prep_site("data/SRM_classified.tif", "SRM")
+cells <- rbind(srg, srm)
+res <- fit_rq2(cells, predictor = "canopy_cover")
+res$comparison          # estimate, 95% CI and AIC for glm / CAR / SAR
+```
+
+What we still need from RQ1: a **single-band** classified GeoTIFF per site (an RGB rendering of the map won't work), plus tree points if we want the density version.
