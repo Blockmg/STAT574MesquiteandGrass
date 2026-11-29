@@ -1,0 +1,224 @@
+---
+title: "RQ2: Mesquite canopy and grass cover"
+author: "Maiya Block Ngaybe"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+params:
+  cls_srg:  "Data/ScriptOutputs/Classification/SRG_classified.tif"   # single-band, codes 1-4
+  cls_srm:  "Data/ScriptOutputs/Classification/SRM_classified.tif"
+  chm_srg:  "Data/ScriptOutputs/LidarProducts/SRG_CHM.tif"           # from LidarProducts.R
+  chm_srm:  "Data/ScriptOutputs/LidarProducts/SRM_CHM.tif"
+  twi_srg:  "Data/ScriptOutputs/LidarProducts/SRG_TWI.tif"
+  twi_srm:  "Data/ScriptOutputs/LidarProducts/SRM_TWI.tif"
+  cell_m:   5      # grid cell size (m)
+  tree_ht:  1      # CHM height (m) above which a pixel counts as mesquite canopy
+  litter_as_nongrass: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 7, fig.height = 4)
+knitr::opts_knit$set(root.dir = here::here())   # paths are relative to the .Rproj folder, like LidarProducts.R
+```
+
+**RQ2:** As mesquite canopy increases, how does the proportion of grass in the visible (non-canopy) ground change, after accounting for site, topographic wetness, and spatial correlation between neighboring cells?
+
+This is the real-data version of `RQ2_tutorial_simulated.Rmd`. The steps are the same; only the inputs differ.
+Each chunk has a short **What** (what the code does) and **Why** (why we need it).
+
+# 0. Packages
+
+```{r packages}
+library(sf)        # class: vector data (grid cells)
+library(spmodel)   # class: spglm(), spgautor(), esv(), loocv(), confint()
+library(spdep)     # class: poly2nb() neighbors, Moran's I
+library(ggplot2)   # class: plots
+library(terra)     # NOT covered in class: needed only to read rasters (map, CHM, TWI)
+expit <- function(x) 1 / (1 + exp(-x))   # same helper as the wildfire slides
+```
+
+**What:** loads packages.
+**Why `terra`?** Our inputs are rasters, which the course didn't cover. We use only five `terra` functions (`rast`, `project`, `ext`, `extract`, `vect`), all inside the helper in Step 1. Everything after Step 1 uses class tools.
+
+# 1. One helper: rasters → grid cells
+
+```{r helper}
+summarise_site <- function(site, cls_path, chm_path, twi_path,
+                           cell_m = params$cell_m, tree_ht = params$tree_ht,
+                           litter_as_nongrass = params$litter_as_nongrass) {
+  # (a) classified map -> 25 cm pixels in UTM 12N (meters), keeping the most common class
+  cls  <- rast(cls_path)
+  tmpl <- rast(project(ext(cls), crs(cls), "EPSG:32612"), res = 0.25, crs = "EPSG:32612")
+  cls  <- project(cls, tmpl, method = "mode")
+
+  # (b) grid of cell_m x cell_m cells over the map
+  cells <- st_sf(site = site,
+                 geometry = st_make_grid(st_as_sfc(st_bbox(cls)), cellsize = cell_m))
+  v <- vect(cells)
+
+  # (c) count pixels of each class in each cell
+  px  <- extract(cls, v)
+  tab <- table(px$ID, factor(px[[2]], levels = 1:4, labels = c("woody", "grass", "bare", "litter")))
+  cells <- cbind(cells[as.integer(rownames(tab)), ], as.data.frame.matrix(tab))
+
+  # (d) CHM: share of each cell taller than tree_ht = mesquite canopy cover
+  chm <- rast(chm_path)
+  cells$cover <- extract(chm, vect(st_transform(cells, crs(chm))),
+                         fun = function(x) mean(x > tree_ht, na.rm = TRUE))[, 2]
+
+  # (e) TWI: mean wetness in each cell
+  twi <- rast(twi_path)
+  cells$twi <- extract(twi, vect(st_transform(cells, crs(twi))), fun = mean, na.rm = TRUE)[, 2]
+
+  # (f) response pieces
+  cells$open     <- cells$grass + cells$bare + if (litter_as_nongrass) cells$litter else 0
+  cells$nongrass <- cells$open - cells$grass
+  cells$prop_grass <- cells$grass / cells$open
+  cells[cells$open > 0 & !is.na(cells$cover) & !is.na(cells$twi), ]
+}
+```
+
+**What, step by step:**
+
+- **(a)** The classified map arrives in latitude/longitude at about 1.4 cm. `project(..., method = "mode")` converts it to meters (UTM 12N) and coarsens it to 25 cm in one step. Each new pixel takes the **most common** class among the small pixels inside it. `"mode"` is used rather than averaging because class codes are categories: an average of "grass" (2) and "litter" (4) would be meaningless.
+- **(b)** `st_make_grid()` (class: `sf`) cuts the map into 5 m × 5 m cells. These cells are our analysis units, like the squirrel grid in Central Park.
+- **(c)** `extract()` lists every pixel with the ID of the cell it falls in; `table()` counts woody / grass / bare / litter pixels per cell. At 25 cm, each 5 m cell holds about 400 pixels.
+- **(d)** From Lindsey's canopy height model, the fraction of each cell taller than 1 m = **mesquite canopy cover** (0 to 1).
+- **(e)** Mean **TWI** per cell: wetter spots may hold more grass regardless of trees.
+- **(f)** `open` = visible ground (not woody); `nongrass` = open minus grass. Cells that are entirely canopy, or outside the CHM/TWI coverage, are dropped.
+
+**Why canopy cover from the CHM and not from the classified map?**
+If both the predictor (woody) and the response (grass) came from the *same* classified map, any pixel the classifier mislabels as woody automatically can't be grass. That would build a negative relationship into the data even if none existed.
+The CHM comes from the LiDAR, a separate instrument, so it avoids that trap.
+
+**Why one function?** We run the same steps for SRG and SRM; a function avoids copying 20 lines twice (where it's easy to fix a bug in one copy and forget the other).
+
+# 2. Build the data for both sites
+
+```{r build}
+cells <- rbind(
+  summarise_site("SRG", params$cls_srg, params$chm_srg, params$twi_srg),
+  summarise_site("SRM", params$cls_srm, params$chm_srm, params$twi_srm)
+)
+cells$site  <- factor(cells$site, levels = c("SRG", "SRM"))
+cells$cover10 <- cells$cover * 10    # canopy in units of 10 percentage points
+table(cells$site)
+```
+
+**What:** runs the helper for each site and stacks the results.
+**Why `cover10`?** A coefficient "per 1.0 change in cover" means going from 0% to 100% canopy in one step, which isn't realistic. "Per 10 percentage points" is easier to explain in the talk.
+
+# 3. Look before modeling
+
+```{r eda, fig.height=3.5}
+ggplot(cells, aes(cover * 100, fill = site)) +
+  geom_histogram(position = "identity", alpha = 0.5, bins = 30) +
+  labs(x = "mesquite canopy cover (%)", y = "cells")
+
+ggplot(cells, aes(cover * 100, prop_grass, color = site)) +
+  geom_point(alpha = 0.4, size = 1) +
+  labs(x = "mesquite canopy cover (%)", y = "proportion grass (visible ground)")
+```
+
+```{r map, fig.height=4}
+ggplot(cells) + geom_sf(aes(fill = prop_grass), color = NA) +
+  facet_wrap(~ site) + scale_fill_viridis_c(name = "grass") + theme_void()
+```
+
+**What:** the canopy cover distribution by site, the raw relationship, and a map of the response.
+**Questions to answer from these plots:**
+
+1. **Do the two sites' canopy ranges overlap?** If SRG cells are all below 10% and SRM all above 40%, the model can't separate "canopy" from "site." That's a limitation to state.
+2. **Does the scatter bend?** A curved drop is expected on the proportion scale; that's what the logit link handles.
+3. **Does the map show patches?** Clumped high- and low-grass areas mean neighboring cells aren't independent.
+
+# 4. Check spatial dependence and cell size
+
+```{r esv, fig.height=3.5}
+m_glm <- spglm(cbind(grass, nongrass) ~ cover10 + twi + site, family = binomial,
+               data = cells, spcov_type = "none")
+cells$resid <- residuals(m_glm, type = "pearson")
+plot(esv(resid ~ 1, data = st_centroid(cells[cells$site == "SRG", ])),
+     main = "SRG: semivariogram of GLM residuals")
+```
+
+**What:** fits the non-spatial binomial model, then plots the empirical semivariogram (`esv()`, the continuous-index lecture) of its residuals at SRG.
+**Why:** a semivariogram that rises with distance means nearby cells have similar leftover errors, so we need the spatial model.
+**Cell size:** the proposal planned to pick cell size from the NDVI semivariogram, but NDVI is out (the 4th image band isn't NIR). This residual semivariogram can play that role. If its range is much larger than 5 m, the 5 m cells are fine. If it's below about 5 m, cells this size already average over most of the dependence, so try `cell_m = 3`.
+
+```{r moran}
+nb <- poly2nb(cells, queen = TRUE)
+moran.test(cells$resid, nb2listw(nb, style = "W", zero.policy = TRUE), zero.policy = TRUE)
+```
+
+**What:** Moran's I on the same residuals, using queen neighbors (cells sharing an edge or corner), like the NY8 example. Cells at different sites never touch, so they aren't neighbors.
+
+# 5. Fit the spatial models
+
+```{r fit}
+f <- cbind(grass, nongrass) ~ cover10 + twi + site
+m_car <- spgautor(f, family = binomial, data = cells, spcov_type = "car", partition_factor = ~ site)
+m_sar <- spgautor(f, family = binomial, data = cells, spcov_type = "sar", partition_factor = ~ site)
+summary(m_car)
+coef(m_car, type = "spcov"); coef(m_sar, type = "spcov")
+```
+
+**What:** the binomial model from the proposal with a CAR or SAR spatial random effect.
+
+- `cbind(grass, nongrass)`: successes and failures among visible pixels, so cells with more visible ground count more.
+- `cover10 + twi + site`: canopy (main question), wetness (covariate), and site (fixed effect; with only 2 sites we can't estimate a random-effect variance).
+- `partition_factor = ~ site`: no spatial correlation between sites, which are about 5 km apart.
+- `coef(..., type = "spcov")`: `de` is the variance of the spatial effect, `range` is ρ. **If ρ is near 1**, the site coefficient's CI may blow up (see the tutorial's spatial confounding note); interpret canopy, not site.
+
+# 6. Compare models (as in the squirrel and wildfire slides)
+
+```{r compare}
+AIC(m_glm, m_car, m_sar)
+data.frame(model = c("glm", "car", "sar"), rbind(loocv(m_glm), loocv(m_car), loocv(m_sar)))
+rbind(glm = confint(m_glm)["cover10", ],
+      car = confint(m_car)["cover10", ],
+      sar = confint(m_sar)["cover10", ])
+```
+
+**What:** AIC and leave-one-out cross-validation (bias, MSPE, RMSPE) for the three models, and the canopy coefficient's 95% CI in each.
+**What to look for:** lower AIC and RMSPE = better. Expect the spatial models' CIs to be **wider** than the GLM's; ignoring spatial dependence makes the GLM overconfident.
+
+# 7. Interpret
+
+```{r interpret}
+best <- m_car   # pick whichever model wins in Step 6
+round(exp(cbind(OR = coef(best), confint(best))), 3)
+```
+
+**What:** exponentiated coefficients = **odds ratios**.
+**Sentence for the report:** "Each additional 10 percentage points of mesquite canopy in a 25 m² cell multiplied the odds that visible ground was grass by OR (95% CI ...), holding site and TWI fixed and accounting for spatial correlation."
+
+```{r effect, fig.height=3.5}
+grid_cov <- seq(0, max(cells$cover10), length.out = 50)
+b <- coef(best, type = "fixed")
+X <- function(srm) cbind(1, grid_cov, mean(cells$twi), srm)   # columns match: intercept, cover10, twi, siteSRM
+pred <- rbind(data.frame(site = "SRG", cover = grid_cov * 10, p = expit(X(0) %*% b)),
+              data.frame(site = "SRM", cover = grid_cov * 10, p = expit(X(1) %*% b)))
+ggplot(pred, aes(cover, p, color = site)) + geom_line(linewidth = 1.2) +
+  labs(x = "mesquite canopy cover (%)", y = "predicted proportion grass", title = "Typical cell (average TWI)")
+```
+
+**What:** predicted grass proportion across the canopy range for each site, at average TWI, using `expit(X %*% coef(fit, type = "fixed"))` from the wildfire slides. This is the figure for the slides.
+
+# 8. Sensitivity checks (pick 1–2 for the report)
+
+```{r sensitivity, eval=FALSE}
+# (a) cell size: rerun the whole file with a different cell size
+#     rmarkdown::render("Script/RQ2_analysis.Rmd", params = list(cell_m = 3))
+# (b) canopy from the classified map instead of the CHM (expect a stronger, partly artificial effect)
+cells$woody_cover10 <- 10 * cells$woody / (cells$woody + cells$open)
+# (c) does the canopy effect differ by site?
+m_int <- spgautor(cbind(grass, nongrass) ~ cover10 * site + twi, family = binomial,
+                  data = cells, spcov_type = "car", partition_factor = ~ site)
+# (d) tree COUNT instead of cover (needs lidR, which LidarProducts.R already uses; not tested here)
+# trees <- lidR::locate_trees(rast(params$chm_srg), lidR::lmf(ws = 3, hmin = params$tree_ht))
+# cells$n_trees[cells$site == "SRG"] <- lengths(st_intersects(cells[cells$site == "SRG", ], st_transform(trees, st_crs(cells))))
+```
+
+**What:** small changes to show the result isn't an artifact of one choice. (b) is especially useful for the talk: it shows *why* we used the CHM.

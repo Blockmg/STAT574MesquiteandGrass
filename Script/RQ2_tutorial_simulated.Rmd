@@ -331,23 +331,9 @@ Each is a small edit to the code above:
 
 # Running it on the real data
 
-The real-data version of Steps 2–7 lives in **`R/rq2_real_data.R`**. It was tested on our training shapefiles and on a fake classified raster in WGS 84.
-It handles what's different about our real files:
+The real-data version is **`Script/RQ2_analysis.Rmd`**. It follows the same steps, with these differences:
 
-- **Class codes 1–4** (woody, grass, bare, litter) keyed on `Classvalue`, because class *names* are spelled differently across files.
-- **WGS 84 (degrees)** → aggregated to 25 cm with the modal class, then projected to **UTM 12N (meters)** with nearest-neighbor so class codes stay whole numbers.
-- **~1.4 cm imagery** → aggregation first, so each 5 m cell has ~400 pixels instead of ~125,000.
-- **Missing `.shx` files** in two training shapefiles → `SHAPE_RESTORE_SHX = YES` rebuilds them.
-- **Litter** → `litter_as_nongrass = TRUE` by default; set `FALSE` if the group decides otherwise.
-- **No tree points yet** → `fit_rq2(cells, predictor = "canopy_cover")` uses canopy cover from the map; switch to `"density"` once tree points exist.
-
-```{r real, eval=FALSE}
-source(here::here("R", "rq2_real_data.R"))
-srg <- prep_site("data/SRG_classified.tif", "SRG")   # single-band class-code GeoTIFF from RQ1
-srm <- prep_site("data/SRM_classified.tif", "SRM")
-cells <- rbind(srg, srm)
-res <- fit_rq2(cells, predictor = "canopy_cover")
-res$comparison          # estimate, 95% CI and AIC for glm / CAR / SAR
-```
-
-What we still need from RQ1: a **single-band** classified GeoTIFF per site (an RGB rendering of the map won't work), plus tree points if we want the density version.
+- **Inputs:** the classified map (class codes 1 woody, 2 grass, 3 bare, 4 litter; WGS 84, ~1.4 cm), plus Lindsey's CHM and TWI from `LidarProducts.R`.
+- **Predictor:** mesquite canopy cover from the **CHM** (share of each cell taller than 1 m) instead of a tree count. This keeps the predictor and response from coming out of the same classified map.
+- **Covariate:** mean **TWI** per cell.
+- **Cell size check:** a semivariogram of GLM residuals (`esv()`) replaces the NDVI variogram, since NDVI is out.
