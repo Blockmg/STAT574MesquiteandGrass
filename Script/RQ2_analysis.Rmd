@@ -8,13 +8,16 @@ output:
 params:
   cls_srg: "Data/Classifications/SRG_clustered.tif"   # Lindsey: use the *_clustered maps for RQ2
   cls_srm: "Data/Classifications/SRM_clustered.tif"
-  chm_srg: "Data/ScriptOutputs/LidarProducts/SRG_CHM.tif"   # optional; skipped if the file is missing
-  chm_srm: "Data/ScriptOutputs/LidarProducts/SRM_CHM.tif"
-  twi_srg: "Data/ScriptOutputs/LidarProducts/SRG_TWI.tif"   # optional; skipped if the file is missing
-  twi_srm: "Data/ScriptOutputs/LidarProducts/SRM_TWI.tif"
-  cell_m: 20          # 20 m = fast (~1 min fits) for exploring; 10 m for the final run (~25 min per fit)
+  # chm_srg: "Data/ScriptOutputs/LidarProducts/SRG_CHM.tif"   # optional; skipped if the file is missing
+  # chm_srm: "Data/ScriptOutputs/LidarProducts/SRM_CHM.tif"
+  # twi_srg: "Data/ScriptOutputs/LidarProducts/SRG_TWI.tif"   # optional; skipped if the file is missing
+  # twi_srm: "Data/ScriptOutputs/LidarProducts/SRM_TWI.tif"
+  cell_m: 30          # 20 m = fast (~1 min fits) for exploring; 10 m for the final run (~25 min per fit)
   tree_ht: 1          # CHM height (m) above which a pixel counts as mesquite canopy
   run_loocv: true     # leave-one-out CV; set false for 10 m cells (too slow)
+  grid: "D:/Project Data/OuputRasters/TopoMeans_on_LandsatPixels_20251113_2247_SHP/TopoMeans_on_LandsatPixels_soil.shp"
+  trees_srg: "Data/ScriptOutputs/Trees/SRG/SRG_trees.gpkg"
+  trees_srm: "Data/ScriptOutputs/Trees/SRM/SRM_trees.gpkg"
 ---
 
 ```{r setup, include=FALSE}
@@ -35,11 +38,26 @@ library(spmodel)   # class: spglm(), spgautor(), esv(), loocv(), confint()
 library(spdep)     # class: poly2nb() neighbors, Moran's I
 library(ggplot2)   # class: plots
 library(terra)     # NOT covered in class: only to read the rasters (Step 1)
+library(exactextractr)   # cell summaries that handle partial pixels at cell edges
+
 expit <- function(x) 1 / (1 + exp(-x))   # wildfire slides helper
 
-use_chm <- file.exists(params$chm_srg) && file.exists(params$chm_srm)
-use_twi <- file.exists(params$twi_srg) && file.exists(params$twi_srm)
-c(cell_m = params$cell_m, use_chm = use_chm, use_twi = use_twi)
+# ---- inputs (paths relative to the .Rproj folder) ----
+cls_srg   <- "Data/Classifications/SRG_clustered.tif"
+cls_srm   <- "Data/Classifications/SRM_clustered.tif"
+chm_srg   <- "Data/ScriptOutputs/LidarProducts/SRG_CHM.tif"
+chm_srm   <- "Data/ScriptOutputs/LidarProducts/SRM_CHM.tif"
+twi_srg   <- "Data/ScriptOutputs/LidarProducts/SRG_TWI.tif"
+twi_srm   <- "Data/ScriptOutputs/LidarProducts/SRM_TWI.tif"
+trees_srg <- "Data/ScriptOutputs/Trees/SRG/SRG_trees.gpkg"
+trees_srm <- "Data/ScriptOutputs/Trees/SRM/SRM_trees.gpkg"
+grid      <- "D:/Project Data/OuputRasters/TopoMeans_on_LandsatPixels_20251113_2247_SHP/TopoMeans_on_LandsatPixels_soil.shp"
+tree_ht   <- 1    # CHM height (m) above which a pixel counts as mesquite canopy
+
+# stop early if a file is missing
+inputs  <- c(cls_srg, cls_srm, chm_srg, chm_srm, twi_srg, twi_srm, trees_srg, trees_srm, grid)
+missing <- inputs[!file.exists(inputs)]
+if (length(missing)) stop("Missing file(s):\n", paste(missing, collapse = "\n"))
 ```
 
 **What:** loads packages and checks which optional LiDAR layers exist.
@@ -48,31 +66,32 @@ c(cell_m = params$cell_m, use_chm = use_chm, use_twi = use_twi)
 # 1. One helper: rasters → grid cells
 
 ```{r helper}
-summarise_site <- function(site, cls_path, chm_path, twi_path, cell_m = params$cell_m) {
+summarise_site <- function(site, cls_path, chm_path, twi_path,trees_path) {
   # (a) count pixels of each class in each cell_m x cell_m block (exact counts)
   cls <- rast(cls_path)
-  f   <- round(cell_m / res(cls)[1])                       # 10 cm pixels -> f = 100 for 10 m cells
-  cnt <- c(aggregate(cls == 1, f, sum, na.rm = TRUE),
-           aggregate(cls == 2, f, sum, na.rm = TRUE),
-           aggregate(cls == 3, f, sum, na.rm = TRUE),
-           aggregate(!is.na(cls), f, sum))
-  names(cnt) <- c("woody", "herb", "bare", "n_px")
-
-  # (b) turn the blocks into sf polygons = our grid cells; keep cells fully inside the map
-  cells <- st_as_sf(as.polygons(cnt, aggregate = FALSE, values = TRUE))
-  cells <- cells[cells$n_px >= 0.95 * f^2 & cells$herb + cells$bare > 0, ]
+  cells <- st_read(grid, wkt_filter = st_as_text(st_as_sfc(st_bbox(cls))), quiet = TRUE)
+  cells <- st_transform(cells[, "pix_id"], crs(cls))
+  # (b) pixel counts per cell; keep cells fully inside the map
+  cnt <- exact_extract(cls, cells, function(v, cf) data.frame(
+           woody = sum(cf[v %in% 1]), herb = sum(cf[v %in% 2]), bare = sum(cf[v %in% 3]),
+           n_px = sum(cf[!is.na(v)])), progress = FALSE)
+  cells <- cbind(cells, round(cnt))
+  full  <- as.numeric(st_area(cells)) / prod(res(cls))
+  cells <- cells[cells$n_px >= 0.99 * full & cells$herb + cells$bare > 0, ]
   cells$site <- site
 
   # (c) canopy cover: from the CHM if we have it, otherwise from the classified map
-  cells$cover <- if (use_chm) {
-    extract(rast(chm_path), vect(cells), fun = function(x) mean(x > params$tree_ht, na.rm = TRUE))[, 2]
-  } else {
-    cells$woody / cells$n_px
-  }
+  cells$cover <- exact_extract(rast(chm_path), cells, function(v, cf)
+    sum(cf[!is.na(v) & v > tree_ht]) / sum(cf[!is.na(v)]), progress = FALSE)
 
-  # (d) TWI (optional): mean wetness per cell
-  if (use_twi) cells$twi <- extract(rast(twi_path), vect(cells), fun = mean, na.rm = TRUE)[, 2]
-
+  # (d) tree density = treetops per ha (from tree_segmentation.Rmd)
+  trees <- st_read(trees_path, quiet = TRUE)
+  cells$n_trees <- lengths(st_intersects(cells, trees))
+  cells$dens    <- cells$n_trees / (as.numeric(st_area(cells)) / 1e4)
+  
+    # (e) mean TWI
+  cells$twi <- exact_extract(rast(twi_path), cells, "mean", progress = FALSE)
+  # response: grass share of visible ground
   cells$prop_herb <- cells$herb / (cells$herb + cells$bare)
   cells[stats::complete.cases(sf::st_drop_geometry(cells)), ]
 }
@@ -91,13 +110,15 @@ summarise_site <- function(site, cls_path, chm_path, twi_path, cell_m = params$c
 # 2. Build the data for both sites
 
 ```{r build}
-cells <- rbind(summarise_site("SRG", params$cls_srg, params$chm_srg, params$twi_srg),
-               summarise_site("SRM", params$cls_srm, params$chm_srm, params$twi_srm))
+cells <- rbind(summarise_site("SRG", cls_srg, chm_srg, twi_srg, trees_srg),
+               summarise_site("SRM", cls_srm, chm_srm, twi_srm, trees_srm))
 cells$site    <- factor(cells$site, levels = c("SRG", "SRM"))
 cells$cover10 <- 10 * cells$cover                     # canopy in units of 10 percentage points
-f_rhs <- if (use_twi) "cover10 + twi + site" else "cover10 + site"
-f     <- as.formula(paste("cbind(herb, bare) ~", f_rhs))
-table(cells$site); f
+cells$dens100 <- cells$dens / 100          # per +100 trees/ha, A 
+cells$prop_herb <- pmin(pmax(cells$prop_herb, 1e-4), 1 - 1e-4)   # beta needs values strictly inside (0, 1)
+f_cover <- prop_herb ~ cover10 + twi + site
+f_dens  <- prop_herb ~ dens100 + twi + site
+table(cells$site)
 ```
 
 **What:** runs the helper for each site and stacks them; builds the model formula (TWI is included only if it exists).
@@ -106,12 +127,11 @@ table(cells$site); f
 # 3. Look before modeling
 
 ```{r eda, fig.height=3.5}
-ggplot(cells, aes(cover * 100, fill = site)) +
-  geom_histogram(position = "identity", alpha = 0.5, bins = 30) +
-  labs(x = "mesquite canopy cover (%)", y = "cells")
-ggplot(cells, aes(cover * 100, prop_herb, color = site)) +
-  geom_point(alpha = 0.4, size = 1) +
-  labs(x = "mesquite canopy cover (%)", y = "grass share of visible ground")
+ggplot(cells, aes(dens, prop_herb, color = site)) + geom_point() +
+  labs(x = "trees per ha", y = "grass share of visible ground")
+ggplot(cells, aes(twi, prop_herb, color = site)) + geom_point() +
+  labs(x = "TWI", y = "grass share of visible ground")
+by(st_drop_geometry(cells)[, c("cover", "dens", "twi")], cells$site, cor)
 ```
 
 ```{r map, fig.height=4}
@@ -128,7 +148,7 @@ ggplot(cells) + geom_sf(aes(fill = prop_herb), color = NA) +
 # 4. Check spatial dependence
 
 ```{r dependence, fig.height=3.5}
-m_glm <- spglm(f, family = binomial, data = cells, spcov_type = "none")
+m_glm <- spglm(f_cover, family = beta, data = cells, spcov_type = "none")
 cells$resid <- residuals(m_glm, type = "pearson")
 plot(esv(resid ~ 1, data = st_centroid(cells[cells$site == "SRG", ])),
      main = "SRG: semivariogram of GLM residuals")
@@ -142,11 +162,36 @@ moran.test(cells$resid, nb2listw(poly2nb(cells, queen = TRUE), style = "W", zero
 # 5. Spatial models
 
 ```{r fit}
-m_car <- spgautor(f, family = binomial, data = cells, spcov_type = "car", partition_factor = ~ site)
-m_sar <- spgautor(f, family = binomial, data = cells, spcov_type = "sar", partition_factor = ~ site)
-summary(m_car)
-rbind(car = coef(m_car, type = "spcov")[c("de", "range")],
-      sar = coef(m_sar, type = "spcov")[c("de", "range")])
+fit_pair <- function(f) list(
+  car = spgautor(f, family = beta, data = cells, spcov_type = "car", partition_factor = ~ site),
+  sar = spgautor(f, family = beta, data = cells, spcov_type = "sar", partition_factor = ~ site))
+m_cover <- fit_pair(f_cover)
+m_dens  <- fit_pair(f_dens)
+summary(m_cover$car); summary(m_dens$car)
+summary(m_cover$sar); summary(m_dens$sar)
+
+# initc <- spcov_initial("car", de = 1, range = 0.8)
+# m_tryc <- spgautor(f_cover, family = beta, data = cells,
+#                   spcov_initial = initc, partition_factor = ~ site)
+# coef(m_tryc, type = "spcov")
+# logLik(m_cover$car); logLik(m_tryc)
+# 
+# inits <- spcov_initial("sar", de = 1, range = 0.8)
+# m_trys <- spgautor(f_cover, family = beta, data = cells,
+#                   spcov_initial = inits, partition_factor = ~ site)
+# coef(m_trys, type = "spcov")
+# logLik(m_cover$sar); logLik(m_trys)
+```
+```{r fit round 2}
+fit_pair <- function(f) list(
+  car = spgautor(f, family = beta, data = cells, partition_factor = ~ site,
+                 spcov_initial = spcov_initial("car", de = 1, range = 0.8)),
+  sar = spgautor(f, family = beta, data = cells, partition_factor = ~ site,
+                 spcov_initial = spcov_initial("sar", de = 1, range = 0.8)))
+m_cover <- fit_pair(f_cover)
+m_dens  <- fit_pair(f_dens)
+summary(m_cover$car); summary(m_dens$car)
+summary(m_cover$sar); summary(m_dens$sar)
 ```
 
 **What:** the proposal's binomial model with a CAR or SAR spatial random effect.
@@ -158,40 +203,46 @@ rbind(car = coef(m_car, type = "spcov")[c("de", "range")],
 # 6. Compare models
 
 ```{r compare}
-AIC(m_glm, m_car, m_sar)
-rbind(glm = confint(m_glm)["cover10", ],
-      car = confint(m_car)["cover10", ],
-      sar = confint(m_sar)["cover10", ])
+g_cover <- spglm(f_cover, family = beta, data = cells, spcov_type = "none")
+g_dens  <- spglm(f_dens,  family = beta, data = cells, spcov_type = "none")
+AIC(g_cover, m_cover$car, m_cover$sar)
+AIC(g_dens,  m_dens$car,  m_dens$sar)
+rbind(glm = confint(g_cover)["cover10", ], car = confint(m_cover$car)["cover10", ], sar = confint(m_cover$sar)["cover10", ])
+rbind(glm = confint(g_dens)["dens100", ],  car = confint(m_dens$car)["dens100", ],  sar = confint(m_dens$sar)["dens100", ])
 ```
 
-```{r loocv, eval=params$run_loocv}
-data.frame(model = c("glm", "car", "sar"),
-           rbind(loocv(m_glm), loocv(m_car), loocv(m_sar)))
+```{r loocv}
+data.frame(predictor = rep(c("canopy", "density"), each = 3),
+           model     = rep(c("glm", "car", "sar"), 2),
+           rbind(loocv(g_cover), loocv(m_cover$car), loocv(m_cover$sar),
+                 loocv(g_dens),  loocv(m_dens$car),  loocv(m_dens$sar)))
 ```
 
-**What:** AIC (lower = better) and the canopy coefficient's 95% CI per model; LOOCV (bias, MSPE, RMSPE) when it's fast enough.
-**Expect:** wider CIs for the spatial models, because the GLM is overconfident when cells are correlated.
+> what i'm seeing (Brandon): After accounting for spatial autocorrelation, neither canopy cover nor tree density showed a strong association with the grass share of visible ground. Estimates were small, and their direction and significance depended on the spatial model. Spatial models predicted grass share substantially better than a non-spatial model (LOOCV RMSPE 0.075–0.084 vs 0.12).
 
-# 7. Interpret
+# 7. Interpret using AIC
 
 ```{r interpret}
-best <- if (AIC(m_car) <= AIC(m_sar)) m_car else m_sar
-round(exp(cbind(OR = coef(best), confint(best))), 3)
+pick <- function(m) if (AIC(m$car) <= AIC(m$sar)) m$car else m$sar
+best_cover <- pick(m_cover)
+best_dens  <- pick(m_dens)
+round(exp(cbind(OR = coef(best_cover), confint(best_cover))), 3)
+round(exp(cbind(OR = coef(best_dens),  confint(best_dens))),  3)
 ```
 
 **Sentence for the report:** "Each additional 10 percentage points of mesquite canopy in a cell multiplied the odds that visible ground was grass by OR (95% CI ...), holding site constant and accounting for spatial correlation."
 
 ```{r effect, fig.height=3.5}
-cov_grid <- seq(0, max(cells$cover10), length.out = 50)
-b <- coef(best, type = "fixed")
-X <- function(srm) {
-  if (use_twi) cbind(1, cov_grid, mean(cells$twi), srm) else cbind(1, cov_grid, srm)
+curve_for <- function(best, var, scale, xlab) {
+  g <- seq(0, max(cells[[var]]), length.out = 50); b <- coef(best, type = "fixed")
+  X <- function(srm) cbind(1, g, mean(cells$twi), srm)
+  pred <- rbind(data.frame(site = "SRG", x = g * scale, p = expit(X(0) %*% b)),
+                data.frame(site = "SRM", x = g * scale, p = expit(X(1) %*% b)))
+  ggplot(pred, aes(x, p, color = site)) + geom_line(linewidth = 1.2) + ylim(0, 1) +
+    labs(x = xlab, y = "predicted grass share", title = "Typical cell (spatial effect = 0)")
 }
-pred <- rbind(data.frame(site = "SRG", cover = cov_grid * 10, p = expit(X(0) %*% b)),
-              data.frame(site = "SRM", cover = cov_grid * 10, p = expit(X(1) %*% b)))
-ggplot(pred, aes(cover, p, color = site)) + geom_line(linewidth = 1.2) + ylim(0, 1) +
-  labs(x = "mesquite canopy cover (%)", y = "predicted grass share",
-       title = "Typical cell (spatial effect = 0)")
+curve_for(best_cover, "cover10", 10,  "mesquite canopy cover (%)")
+curve_for(best_dens,  "dens100", 100, "trees per ha")
 ```
 
 **What:** predicted grass share across the canopy range for each site, using `expit(X %*% coef(fit, type = "fixed"))` from the wildfire slides. This is the slide figure.
@@ -201,12 +252,8 @@ ggplot(pred, aes(cover, p, color = site)) + geom_line(linewidth = 1.2) + ylim(0,
 ```{r sensitivity, eval=FALSE}
 # (a) final run with 10 m cells (each spgautor fit ~25 min; skip LOOCV):
 #     rmarkdown::render("Script/RQ2_analysis.Rmd", params = list(cell_m = 10, run_loocv = FALSE))
-# (b) does the canopy effect differ by site?
-m_int <- spgautor(update(f, . ~ . + cover10:site), family = binomial, data = cells,
-                  spcov_type = "car", partition_factor = ~ site)
-# (c) geostatistical alternative at fine scale (continuous-index lecture, big-data option):
-m_geo <- spglm(f, family = binomial, data = st_centroid(cells), spcov_type = "exponential",
-               local = TRUE, partition_factor = ~ site)
+spgautor(prop_herb ~ cover10 + dens100 + twi + site, family = beta, data = cells,
+         spcov_type = "car", partition_factor = ~ site)
 ```
 
 **Limitations to state:**
