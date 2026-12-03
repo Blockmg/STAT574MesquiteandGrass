@@ -1,0 +1,70 @@
+---
+title: "Question 2"
+author: "Group 2"
+date: "2026-11-30"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+library(terra)
+SRG10 <- rast("SRG_grid_10m.tif")
+SRM10 <- rast("SRM_grid_10m.tif")
+plot(SRG10)
+plot(SRM10)
+
+```
+
+
+
+```{r}
+library(spmodel)
+library(sf)
+
+```
+
+```{r}
+SRG10_sf <- SRG10 |>
+  as.polygons(dissolve = FALSE) |>
+  st_as_sf()
+
+SRG10_sf$prop_grass <- SRG10_sf$pct_grass/ (SRG10_sf$pct_grass + SRG10_sf$pct_bare)
+
+plot(SRG10_sf)
+
+SRM10_sf <- SRM10 |>
+  as.polygons(dissolve = FALSE) |>
+  st_as_sf()
+
+SRM10_sf$prop_grass <- SRM10_sf$pct_grass/ (SRM10_sf$pct_grass + SRM10_sf$pct_bare)
+
+plot(SRM10_sf)
+```
+
+```{r}
+#With trees as outcome
+SRG_CAR <- spgautor(tree_count ~ prop_grass, family = poisson,
+data = SRG10_sf, spcov_type = "car")
+summary(SRG_CAR)
+
+#with grass proportion as outcome
+SRG_CAR <- spgautor(prop_grass ~ tree_count + twi_mean,family = beta,
+data = SRG10_sf, spcov_type = "car")
+summary(SRG_CAR)
+
+#With trees as outcome
+SRM_CAR <- spgautor(tree_count ~ prop_grass, family = poisson,
+data = SRM10_sf, spcov_type = "car")
+summary(SRM_CAR)
+
+#with grass proportion as outcome
+SRM_CAR <- spgautor(prop_grass ~ tree_count, family = beta,
+data = SRM10_sf, spcov_type = "car")
+summary(SRM_CAR)
+
+```
+
