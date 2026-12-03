@@ -1,0 +1,233 @@
+---
+title: "Tree detection"
+output:
+  html_document:
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = "center", dpi = 110)
+library(terra); library(sf); library(exactextractr); library(ggplot2)# ----------------------------------------------
+```
+
+```{r settings}
+# ---------------- change these ----------------
+site <- "SRM"                       # "SRG" or "SRM"
+
+chm_file  <- paste0("C:/Users/butterzs/Dropbox/2.Field_Research/STAT574MesquiteandGrass/Data/ScriptOutputs/LidarProducts/", site, "_CHM.tif")
+cls_file  <- paste0("C:/Users/butterzs/Dropbox/2.Field_Research/STAT574MesquiteandGrass/Data/Classifications/", site, "_clustered.tif")
+grid_file <- "D:/Project Data/OuputRasters/TopoMeans_on_LandsatPixels_20251113_2247_SHP/TopoMeans_on_LandsatPixels_soil.shp"
+out_dir   <- paste0("C:/Users/butterzs/Dropbox/2.Field_Research/STAT574MesquiteandGrass/Data/ScriptOutputs/Trees/", site)
+
+crop_m <- 0          # test on a central square this wide (m). 0 = whole site
+
+smooth  <- 0.3        # smoothing before finding peaks (m)
+min_h   <- 1.0        # shortest treetop (m)
+tpi_min <- 0.2        # treetop must stand this far above its surroundings (m)
+tpi_rad <- 1.5        # surroundings for TPI (m)
+spacing <- function(h) pmin(pmax(1.0 + 0.4 * h, 1.5), 4)   # min distance between treetops (m)
+min_area <- 2         # smallest crown kept (m2)
+merge_dip <- 0.3      # join two neighbouring tops into one multi-stem tree if the dip between them
+                      # is less than this share of the lower top's height. 0 = never join
+max_stem_dist <- 4    # stems more than this far (m) from the tree's main top are never joined
+
+height_breaks <- c(0, 1.5, 3, Inf)   # m
+area_breaks   <- c(0, 5, 20, Inf)    # m2
+terraOptions(progress = 0)
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+grey_pal <- grey.colors(50, start = 1, end = 0)
+theme_set(theme_bw())
+```
+
+```{r process, include = FALSE}
+# --- load ---
+chm <- rast(chm_file)
+cls <- rast(cls_file)
+
+# test Crop
+if (crop_m > 0) {
+  e <- ext(chm); cx <- mean(c(e$xmin, e$xmax)); cy <- mean(c(e$ymin, e$ymax))
+  chm <- crop(chm, ext(cx - crop_m / 2, cx + crop_m / 2, cy - crop_m / 2, cy + crop_m / 2))
+}
+cls <- resample(cls, chm, method = "near")
+chm[chm < 0] <- 0
+px <- prod(res(chm))
+
+# --- smooth, crown mask = woody (class 1) and > 0.3 m ---
+chm_s <- focal(chm, focalMat(chm, smooth, "Gauss"), "sum", na.rm = TRUE)
+woody <- (cls == 1) & (chm_s > 0.3)
+
+# --- each woody pixel climbs to its highest neighbour until it reaches a peak ---
+idx <- which(values(woody) == 1)
+h   <- values(chm_s)[idx] + seq_along(idx) * 1e-9          # tiny offset breaks ties
+nc  <- ncol(chm); nr <- nrow(chm)
+pos <- integer(ncell(chm)); pos[idx] <- seq_along(idx)
+rw  <- (idx - 1) %/% nc + 1; cl <- (idx - 1) %% nc + 1
+up  <- seq_along(idx); up_h <- h
+for (dr in -1:1) for (dc in -1:1) {
+  inside <- rw + dr >= 1 & rw + dr <= nr & cl + dc >= 1 & cl + dc <= nc
+  nb <- integer(length(idx)); nb[inside] <- pos[idx[inside] + dr * nc + dc]
+  better <- nb > 0 & h[pmax(nb, 1)] > up_h
+  up[better] <- nb[better]; up_h[better] <- h[nb[better]]
+}
+repeat { nxt <- up[up]; if (all(nxt == up)) break; up <- nxt }
+
+# --- peaks ---
+patch <- patches(classify(woody, cbind(0, NA)))
+pk <- data.frame(id = unique(up))
+pk$h <- h[pk$id]
+pk[, c("x", "y")] <- xyFromCell(chm, idx[pk$id])
+pk$patch <- values(patch)[idx[pk$id]]
+mean_around <- focal(chm, focalMat(chm, tpi_rad, "circle"), "sum", na.rm = TRUE)
+pk$tpi <- pk$h - extract(mean_around, as.matrix(pk[, c("x", "y")]))[, 1]
+
+# --- keep a peak if tall, high TPI, and no taller kept peak within spacing(h) ---
+pk$status <- ifelse(pk$h < min_h, "too short", ifelse(pk$tpi < tpi_min, "low TPI", "candidate"))
+pick_tops <- function(pk, tpi_min, spacing) {
+  cand <- which(pk$h >= min_h & pk$tpi >= tpi_min)
+  cand <- cand[order(-pk$h[cand])]
+  keep <- integer(0)
+  for (i in cand) {
+    d <- sqrt((pk$x[keep] - pk$x[i])^2 + (pk$y[keep] - pk$y[i])^2)
+    if (!any(d < spacing(pk$h[i]))) keep <- c(keep, i)
+  }
+  keep
+}
+tops <- pick_tops(pk, tpi_min, spacing)
+pk$status[pk$status == "candidate"] <- "too close"
+pk$status[tops] <- "treetop"
+
+# --- every other peak joins the nearest treetop in the same woody patch ---
+pk$tree <- NA
+pk$tree[tops] <- seq_along(tops)
+for (i in which(is.na(pk$tree))) {
+  same <- tops[pk$patch[tops] == pk$patch[i]]
+  if (length(same)) pk$tree[i] <- pk$tree[same[which.min((pk$x[same] - pk$x[i])^2 + (pk$y[same] - pk$y[i])^2)]]
+}
+tree_of_pixel <- pk$tree[match(up, pk$id)]
+
+# --- multi-stem trees: join neighbouring tops when the dip between them is shallow ---
+top_h <- as.vector(tapply(h, factor(tree_of_pixel, levels = seq_along(tops)), max))   # highest point of each crown
+top_h[is.na(top_h)] <- pk$h[tops][is.na(top_h)]
+edge <- function(j, inside) {                     # pixel pairs on the border between two crowns
+  k <- which(inside); k <- k[pos[j[k]] > 0]; m <- pos[j[k]]
+  a <- tree_of_pixel[k]; b <- tree_of_pixel[m]; ok <- !is.na(a) & !is.na(b) & a != b
+  data.frame(a = pmin(a, b)[ok], b = pmax(a, b)[ok], s = pmin(h[k], h[m])[ok])
+}
+border <- rbind(edge(idx + 1, cl < nc), edge(idx + nc, rw < nr))
+if (nrow(border)) {
+  saddle <- aggregate(s ~ a + b, border, max)     # highest point where the two crowns meet
+} else saddle <- data.frame(a = integer(0), b = integer(0), s = numeric(0))
+saddle$lower_top <- pmin(top_h[saddle$a], top_h[saddle$b])
+saddle$dip <- saddle$lower_top - saddle$s
+saddle$join <- saddle$dip < merge_dip * saddle$lower_top   # shallow enough (distance checked below)
+main <- seq_along(tops)                           # each top points to the tallest top of its tree
+find <- function(x) { while (main[x] != x) x <- main[x]; x }
+for (k in which(saddle$join)[order(saddle$dip[saddle$join])]) {
+  ra <- find(saddle$a[k]); rb <- find(saddle$b[k])
+  near <- sqrt((pk$x[tops][ra] - pk$x[tops][rb])^2 + (pk$y[tops][ra] - pk$y[tops][rb])^2) <= max_stem_dist
+  if (ra != rb && near) { if (top_h[ra] >= top_h[rb]) main[rb] <- ra else main[ra] <- rb }
+}
+main <- sapply(seq_along(tops), find)
+saddle$join <- main[saddle$a] == main[saddle$b]              # what was actually joined
+n_stems <- tabulate(main, length(tops))
+tree_of_pixel <- main[tree_of_pixel]
+crowns <- rast(chm); values(crowns) <- NA; crowns[idx] <- tree_of_pixel
+
+# --- one row per tree ---
+raw <- values(chm)[idx]
+trees <- data.frame(tree = sort(unique(na.omit(tree_of_pixel))))
+trees$crown_area_m2 <- as.vector(table(factor(tree_of_pixel, levels = trees$tree))) * px
+trees$max_height_m  <- as.vector(tapply(raw, factor(tree_of_pixel, levels = trees$tree), max))
+trees$mean_height_m <- as.vector(tapply(raw, factor(tree_of_pixel, levels = trees$tree), mean))
+trees$x <- pk$x[tops][trees$tree]; trees$y <- pk$y[tops][trees$tree]
+trees$n_stems <- n_stems[trees$tree]
+trees <- trees[trees$crown_area_m2 >= min_area, ]
+crowns[!(values(crowns) %in% trees$tree)] <- NA          # drop crowns of removed trees
+trees$height_class <- cut(trees$max_height_m, height_breaks, right = FALSE)
+trees$area_class   <- cut(trees$crown_area_m2, area_breaks, right = FALSE)
+trees$group <- paste0("h", as.integer(trees$height_class), "_a", as.integer(trees$area_class))
+trees_sf <- st_as_sf(trees, coords = c("x", "y"), crs = crs(chm), remove = FALSE)
+
+# --- Landsat 30 m grid ---
+box  <- st_as_sfc(st_bbox(chm))
+grid <- st_read(grid_file, wkt_filter = st_as_text(box), quiet = TRUE)
+grid$cover <- exact_extract(chm, grid, function(v, f) sum(f[!is.na(v)]), progress = FALSE) * px / as.numeric(st_area(grid))
+grid <- grid[grid$cover >= 0.99, ]                       # only cells fully inside the image
+r30  <- rasterize(vect(grid), rast(ext(vect(grid)), resolution = 30, crs = crs(chm)), field = "pix_id")
+count30 <- function(pts) {                              # trees per 30 m cell
+  out <- r30 * 0
+  cell <- na.omit(cellFromXY(r30, st_coordinates(pts)))
+  if (length(cell)) { tb <- table(cell); out[as.integer(names(tb))] <- as.vector(tb) }
+  mask(out, r30)
+}
+n_trees <- count30(trees_sf)
+groups  <- sort(unique(trees$group))
+n_group <- rast(lapply(groups, function(g) count30(trees_sf[trees_sf$group == g, ])))
+names(n_group) <- groups
+
+# --- save ---
+st_write(trees_sf, file.path(out_dir, paste0(site, "_trees.gpkg")), delete_dsn = TRUE, quiet = TRUE)
+writeRaster(crowns, file.path(out_dir, paste0(site, "_crowns.tif")), overwrite = TRUE)
+writeRaster(c(n_trees, n_trees / 0.09, r30), file.path(out_dir, paste0(site, "_trees_30m.tif")),
+            names = c("n_trees", "trees_per_ha", "pix_id"), overwrite = TRUE)
+writeRaster(c(n_group, n_group / 0.09), file.path(out_dir, paste0(site, "_groups_30m.tif")),
+            names = c(paste0("n_", groups), paste0("ha_", groups)), overwrite = TRUE)
+```
+
+## `r site`: `r nrow(trees)` trees, `r round(nrow(trees) / (ncell(chm) * px / 1e4))` per ha, `r sum(trees$n_stems > 1)` multi-stem
+
+```{r inputs, fig.width = 11, fig.height = 5}
+par(mfrow = c(1, 2))
+plot(chm, col = grey_pal, main = "Height (m)", axes = FALSE)
+plot(cls, col = c("darkgreen", "yellowgreen", "tan"), main = "Classes", axes = FALSE)
+```
+
+### Peaks
+
+```{r peaks, fig.width = 9, fig.height = 9}
+cols <- c("treetop" = "red", "too close" = "blue", "low TPI" = "orange", "too short" = "grey60")
+plot(chm_s, col = grey_pal, main = "Peaks", axes = FALSE)
+points(pk$x, pk$y, pch = 19, col = cols[pk$status], cex = ifelse(pk$status == "treetop", 1, 0.4))
+legend("topright", names(cols), col = cols, pch = 19, bg = "white")
+```
+
+### Crowns
+
+```{r crowns, fig.width = 9, fig.height = 9}
+plot(chm, col = grey_pal, main = "Crowns", axes = FALSE)
+lines(as.polygons(crowns), col = "red")
+st <- which(main != seq_along(tops))              # extra stems
+segments(pk$x[tops][st], pk$y[tops][st], pk$x[tops][main[st]], pk$y[tops][main[st]], col = "blue", lwd = 1.5)
+points(pk$x[tops][st], pk$y[tops][st], pch = 1, col = "blue", cex = 0.8)
+points(trees$x, trees$y, pch = 19, cex = 0.6)
+legend("topright", c("tree", "extra stem"), pch = c(19, 1), col = c("black", "blue"), bg = "white")
+```
+
+```{r compare, fig.width = 11, fig.height = 5}
+par(mfrow = c(1, 2))
+set.seed(1); rand <- sample(rainbow(50), 1e5, TRUE)
+plot(patch, col = rand, legend = FALSE, axes = FALSE, main = paste("Connected patches:", length(unique(na.omit(values(patch))))))
+plot(crowns, col = rand, legend = FALSE, axes = FALSE, main = paste("Split crowns:", nrow(trees)))
+```
+
+### Tuning
+
+```{r tpi, fig.width = 7, fig.height = 3.5}
+ggplot(pk[pk$h >= min_h, ], aes(tpi)) + geom_histogram(bins = 40) +
+  geom_vline(xintercept = tpi_min, colour = "red") + labs(x = "TPI of peaks (red = tpi_min)", y = "Peaks")
+```
+
+### Trees
+
+```{r trees, fig.width = 11, fig.height = 4}
+par(mfrow = c(1, 3))
+hist(trees$max_height_m, 30, main = "Max height", xlab = "m", col = "darkgreen")
+hist(log10(trees$crown_area_m2), 30, main = "Crown area", xlab = "log10 m2", col = "darkgreen")
+plot(trees$crown_area_m2, trees$max_height_m, log = "x", pch = 19, cex = 0.5,
+     xlab = "Crown area (m2)", ylab = "Max height (m)", main = "Height vs area")
+abline(h = height_breaks, v = area_breaks, lty = 3)
+```
+
+
+Group names: `h` = height class, `a` = area class, numbered from smallest (see breaks in settings).
