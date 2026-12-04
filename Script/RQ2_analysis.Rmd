@@ -119,6 +119,7 @@ cells$prop_herb <- pmin(pmax(cells$prop_herb, 1e-4), 1 - 1e-4)   # beta needs va
 f_cover <- prop_herb ~ cover10 + twi + site
 f_dens  <- prop_herb ~ dens100 + twi + site
 table(cells$site)
+
 ```
 
 **What:** runs the helper for each site and stacks them; builds the model formula (TWI is included only if it exists).
@@ -135,8 +136,7 @@ by(st_drop_geometry(cells)[, c("cover", "dens", "twi")], cells$site, cor)
 ```
 
 ```{r map, fig.height=4}
-ggplot(cells) + geom_sf(aes(fill = prop_herb), color = NA) +
-  facet_wrap(~ site) + scale_fill_viridis_c(name = "grass") + theme_void()
+ggplot(cells) + geom_sf(aes(fill = prop_herb), color = NA) + scale_fill_viridis_c(name = "grass") + theme_void()
 ```
 
 **Questions to answer from these plots:**
@@ -152,6 +152,8 @@ m_glm <- spglm(f_cover, family = beta, data = cells, spcov_type = "none")
 cells$resid <- residuals(m_glm, type = "pearson")
 plot(esv(resid ~ 1, data = st_centroid(cells[cells$site == "SRG", ])),
      main = "SRG: semivariogram of GLM residuals")
+plot(esv(resid ~ 1, data = st_centroid(cells[cells$site == "SRM", ])),
+     main = "SRM: semivariogram of GLM residuals")
 moran.test(cells$resid, nb2listw(poly2nb(cells, queen = TRUE), style = "W", zero.policy = TRUE),
            zero.policy = TRUE)
 ```
@@ -170,29 +172,31 @@ m_dens  <- fit_pair(f_dens)
 summary(m_cover$car); summary(m_dens$car)
 summary(m_cover$sar); summary(m_dens$sar)
 
-# initc <- spcov_initial("car", de = 1, range = 0.8)
-# m_tryc <- spgautor(f_cover, family = beta, data = cells,
-#                   spcov_initial = initc, partition_factor = ~ site)
-# coef(m_tryc, type = "spcov")
-# logLik(m_cover$car); logLik(m_tryc)
-# 
-# inits <- spcov_initial("sar", de = 1, range = 0.8)
-# m_trys <- spgautor(f_cover, family = beta, data = cells,
-#                   spcov_initial = inits, partition_factor = ~ site)
-# coef(m_trys, type = "spcov")
-# logLik(m_cover$sar); logLik(m_trys)
-```
-```{r fit round 2}
-fit_pair <- function(f) list(
-  car = spgautor(f, family = beta, data = cells, partition_factor = ~ site,
-                 spcov_initial = spcov_initial("car", de = 1, range = 0.8)),
-  sar = spgautor(f, family = beta, data = cells, partition_factor = ~ site,
-                 spcov_initial = spcov_initial("sar", de = 1, range = 0.8)))
-m_cover <- fit_pair(f_cover)
-m_dens  <- fit_pair(f_dens)
 summary(m_cover$car); summary(m_dens$car)
 summary(m_cover$sar); summary(m_dens$sar)
 ```
+
+
+```{r fit}
+initc <- spcov_initial("car", de = .45)
+m_tryc <- spgautor(f_cover, family = beta, data = cells,
+                  spcov_initial = initc, partition_factor = ~ site)
+coef(m_tryc, type = "spcov")
+logLik(m_cover$car); logLik(m_tryc)
+
+inits <- spcov_initial("sar", de = .45)
+m_trys <- spgautor(f_cover, family = beta, data = cells,
+                  spcov_initial = inits, partition_factor = ~ site)
+coef(m_trys, type = "spcov")
+logLik(m_cover$sar); logLik(m_trys)
+
+m_tryt <- spgautor(prop_herb ~ dens * cover10 + twi , family = beta, data = cells,
+                  spcov_initial = inits, partition_factor = ~ site)
+coef(m_tryt, type = "spcov")
+logLik(m_densplus); logLik(m_tryt)
+summary(m_densplus);summary(m_tryc);summary(m_trys);summary(m_tryt)
+```
+
 
 **What:** the proposal's binomial model with a CAR or SAR spatial random effect.
 
