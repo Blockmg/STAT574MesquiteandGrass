@@ -1,5 +1,5 @@
 ---
-title: "Question 2"
+title: "Spatial modeling of grass cover (report Section 3.2)"
 author: "Group 2"
 date: "2026-11-30"
 output: pdf_document
@@ -10,11 +10,16 @@ knitr::opts_chunk$set(echo = TRUE)
 ```
 
 
+## 1. Load the 30 m grids
+
+Set `grid_dir` to the folder holding `SRG_grid_30m.tif` and `SRM_grid_30m.tif` (default: the folder this file is knit from).
+
 ```{r}
+grid_dir <- "."
 library(terra)
 
-SRG30 <- rast("SRG_grid_30m.tif")
-SRM30 <- rast("SRM_grid_30m.tif")
+SRG30 <- rast(file.path(grid_dir, "SRG_grid_30m.tif"))
+SRM30 <- rast(file.path(grid_dir, "SRM_grid_30m.tif"))
 
 plot(SRG30)
 plot(SRM30)
@@ -24,6 +29,7 @@ plot(SRM30)
 
 ```{r}
 library(spmodel)
+library(ggplot2)
 library(sf)
 
 ```
@@ -53,6 +59,8 @@ plot(SRG30_sf["prop_grass"], main="SRG grass proportion by 30 m square")
 plot(SRG30_sf["twi_mean"], main = "SRG Topographic Wetness Index by 30 m square")
 
 ```
+## 2. Combine the two sites
+
 ```{r}
 SRG30_sf$site <- "SRG"
 SRM30_sf$site <- "SRM"
@@ -60,6 +68,8 @@ SRM30_sf$site <- "SRM"
 combined30_sf <- rbind(SRG30_sf,SRM30_sf)
 
 ```
+
+## 3. Non-spatial, SAR and CAR beta models (combined sites)
 
 ```{r}
 #Combined dataset with grass proportion as outcome
@@ -77,12 +87,27 @@ summary(glm_fit)
 ```
 
 
+## 4. Compare model fit (AIC and leave-one-out prediction)
+
 ```{r}
 AIC(glm_fit, SAR_fit, CAR_fit)
 
 t(sapply(list("glm" = glm_fit, "SAR" = SAR_fit, "CAR" = CAR_fit), loocv))
 ```
 
+## 5. CAR model with site as a predictor
+
+Checks whether adding site as a fixed effect improves the CAR model. The report compares its AIC with the CAR model above and keeps the model without site.
+
+```{r}
+CAR_site <- spgautor(prop_grass ~ tree_count + twi_mean + site, partition_factor = ~ site, family = beta,
+data = combined30_sf, spcov_type = "car")
+summary(CAR_site)
+AIC(CAR_fit, CAR_site)
+```
+
+
+## 6. Figures: grass share vs. tree count and TWI
 
 ```{r}
 ggplot(data = combined30_sf, aes(x = tree_count, y = prop_grass, colour = site))+
@@ -113,6 +138,8 @@ ggsave("RQ2_twi.png", width = 9, height = 6, dpi = 300)
 
 ```
 
+
+## 7. Separate CAR models for each site
 
 ```{r}
 #Separate site models
