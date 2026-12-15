@@ -1,0 +1,178 @@
+---
+title: "Flux and vegetation structure around each tower"
+output:
+  html_document:
+    code_folding: hide
+---
+
+```{r settings}
+# ---------------- change these ----------------
+cells_file  <- "Data/RQ2_cells.gpkg"            # saved by RQ2_analysis.Rmd (build chunk)
+trees_files <- c(SRG = "Data/ScriptOutputs/Trees/SRG/SRG_trees.gpkg",
+                 SRM = "Data/ScriptOutputs/Trees/SRM/SRM_trees.gpkg")
+fpca_scores <- "Data/fpca_scores.csv"       # from fpca_flux.R (both sites)
+fpca_eigen  <- "Data/fpca_eigenfunctions.csv"
+
+# tower locations (lon, lat; check against the AmeriFlux site pages)
+towers <- data.frame(site = c("SRG", "SRM"), lon = c(-110.8277, -110.8661), lat = c(31.7894, 31.8214))
+
+# weighting: how much each 30 m cell counts, by distance d (m) from the tower
+schemes <- list(
+  "equal"         = function(d) rep(1, length(d)),
+  "within 100 m"  = function(d) as.numeric(d <= 100),
+  "Gaussian 50 m" = function(d) exp(-(d / 50)^2),
+  "Gaussian 100 m"= function(d) exp(-(d / 100)^2))
+main_scheme <- "Gaussian 100 m"
+
+small_max <- 5      # crown area (m2) below which a tree is "small"
+large_min <- 20     # crown area (m2) at or above which a tree is "large"
+spring  <- 60:151   # day of year, Mar-May
+monsoon <- 182:273  # day of year, Jul-Sep
+# ----------------------------------------------
+```
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = "center", dpi = 110)
+knitr::opts_knit$set(root.dir = here::here())
+library(sf); library(ggplot2)
+theme_set(theme_bw())
+site_col <- c(SRG = "#d9822b", SRM = "#1f6fb4")
+```
+
+```{r structure, include = FALSE}
+cells <- st_read(cells_file, quiet = TRUE)
+cells$site <- as.character(cells$site)
+
+# trees per ha by crown size, per cell
+for (s in names(trees_files)) {
+  tr <- st_transform(st_read(trees_files[[s]], quiet = TRUE), st_crs(cells))
+  i  <- cells$site == s
+  ha <- as.numeric(st_area(cells[i, ])) / 1e4
+  cnt <- function(k) lengths(st_intersects(cells[i, ], tr[k, ])) / ha
+  cells$dens_small[i] <- cnt(tr$crown_area_m2 <  small_max)
+  cells$dens_large[i] <- cnt(tr$crown_area_m2 >= large_min)
+}
+cells$grass_frac <- cells$herb / cells$n_px          # grass share of the whole cell
+cells$bare_frac  <- cells$bare / cells$n_px
+
+# distance from each cell centre to its tower
+tw <- st_transform(st_as_sf(towers, coords = c("lon", "lat"), crs = 4326), st_crs(cells))
+cells$dist <- as.numeric(st_distance(st_centroid(cells), tw[match(cells$site, tw$site), ], by_element = TRUE))
+
+vars <- c(canopy = "cover", grass = "grass_frac", bare = "bare_frac", grass_share = "prop_herb",
+          trees_ha = "dens", small_ha = "dens_small", large_ha = "dens_large", twi = "twi")
+wmean <- function(x, w) sum(w * x, na.rm = TRUE) / sum(w[!is.na(x)])
+struct <- do.call(rbind, lapply(names(schemes), function(sc) do.call(rbind, lapply(c("SRG", "SRM"), function(s) {
+  d <- cells[cells$site == s, ]; w <- schemes[[sc]](d$dist)
+  data.frame(scheme = sc, site = s, n_cells = sum(w > 0.01), t(sapply(vars, function(v) wmean(d[[v]], w))))
+}))))
+```
+
+```{r flux, include = FALSE}
+sc  <- read.csv(fpca_scores); eig <- read.csv(fpca_eigen)
+sc  <- sc[sc$yr >= 2008 & sc$yr <= 2016, ]
+curve <- function(v, s) {
+  e <- eig[eig$var == v, ]
+  m <- colMeans(sc[sc$site == paste0("US-", s), paste0(v, "_PC", 1:3)])
+  as.numeric(e$mu + as.matrix(e[, paste0("PC", 1:3)]) %*% m)
+}
+flux <- do.call(rbind, lapply(c("SRG", "SRM"), function(s) data.frame(site = s,
+  spring_GPP  = mean(curve("GPP", s)[spring]),  monsoon_GPP = mean(curve("GPP", s)[monsoon]),
+  spring_ET   = mean(curve("ET",  s)[spring]),  monsoon_ET  = mean(curve("ET",  s)[monsoon]),
+  spring_NEE  = mean(curve("NEE_VUT_REF", s)[spring]), monsoon_NEE = mean(curve("NEE_VUT_REF", s)[monsoon]))))
+curves <- do.call(rbind, lapply(c("SRG", "SRM"), function(s) data.frame(site = s, doy = 1:365,
+  GPP = curve("GPP", s), ET = curve("ET", s))))
+```
+
+## Weights around each tower
+
+```{r weight-map, fig.width = 10, fig.height = 4.5}
+cells$w_main <- schemes[[main_scheme]](cells$dist)
+wplot <- function(s) ggplot(cells[cells$site == s, ]) + geom_sf(aes(fill = w_main), colour = "white", linewidth = .1) +
+  geom_sf(data = tw[tw$site == s, ], shape = 4, size = 4, stroke = 1.5, colour = "red") +
+  scale_fill_viridis_c(name = "weight", limits = c(0, 1)) + labs(title = s) + theme_void()
+if (requireNamespace("gridExtra", quietly = TRUE)) gridExtra::grid.arrange(wplot("SRG"), wplot("SRM"), ncol = 2,
+  top = paste("Cell weights:", main_scheme, "(red x = tower)")) else { print(wplot("SRG")); print(wplot("SRM")) }
+```
+
+## Structure (main weighting)
+
+```{r structure-table}
+m <- struct[struct$scheme == main_scheme, ]
+tab <- data.frame(t(m[, names(vars)])); names(tab) <- m$site
+tab$`SRM / SRG` <- tab$SRM / tab$SRG
+rownames(tab) <- c("Canopy cover (CHM > 1 m)", "Grass cover (share of cell)", "Bare ground (share of cell)",
+                   "Grass / (grass + bare)", "Trees per ha", "Small trees per ha", "Large trees per ha", "TWI")
+knitr::kable(tab, digits = 2)
+```
+
+## Fluxes (`r min(sc$yr)`–`r max(sc$yr)`, rebuilt from the FPCA)
+
+```{r flux-table}
+ft <- data.frame(t(flux[, -1])); names(ft) <- flux$site
+ft$`SRM - SRG` <- ft$SRM - ft$SRG
+ft$`SRM / SRG` <- ifelse(grepl("NEE", rownames(ft)), NA, ft$SRM / ft$SRG)   # NEE changes sign: no ratio
+rownames(ft) <- c("Spring GPP (gC m-2 d-1)", "Monsoon GPP (gC m-2 d-1)", "Spring ET (mm d-1)",
+                  "Monsoon ET (mm d-1)", "Spring NEE (gC m-2 d-1)", "Monsoon NEE (gC m-2 d-1)")
+knitr::kable(ft, digits = 2)
+```
+
+```{r curves, fig.width = 10, fig.height = 3.5}
+cl <- reshape(curves, direction = "long", varying = c("GPP", "ET"), v.names = "value",
+              timevar = "flux", times = c("GPP (gC m-2 d-1)", "ET (mm d-1)"))
+ggplot(cl, aes(doy, value, colour = site)) + geom_line(linewidth = 1) +
+  annotate("rect", xmin = range(spring)[1], xmax = range(spring)[2], ymin = -Inf, ymax = Inf, alpha = .08) +
+  annotate("rect", xmin = range(monsoon)[1], xmax = range(monsoon)[2], ymin = -Inf, ymax = Inf, alpha = .08) +
+  facet_wrap(~ flux, scales = "free_y") + scale_colour_manual(values = site_col) +
+  labs(x = "Day of year (shaded: spring, monsoon)", y = NULL, colour = NULL)
+```
+
+## Which structural difference matches which flux difference?
+
+```{r ratios, fig.width = 8, fig.height = 5}
+r <- rbind(data.frame(what = rownames(tab), ratio = tab$`SRM / SRG`, type = "structure"),
+           data.frame(what = rownames(ft)[!grepl("NEE", rownames(ft))],
+                      ratio = ft$`SRM / SRG`[!grepl("NEE", rownames(ft))], type = "flux"))
+r <- r[is.finite(r$ratio) & r$ratio > 0 & r$what != "TWI", ]
+r$what <- factor(r$what, r$what[order(r$ratio)])
+ggplot(r, aes(ratio, what, colour = type)) + geom_vline(xintercept = 1, linetype = 2) +
+  geom_point(size = 3) + scale_x_log10() + scale_colour_manual(values = c(structure = "grey40", flux = "#1b5e20")) +
+  labs(x = "US-SRM / US-SRG (log scale; 1 = no difference)", y = NULL, colour = NULL)
+```
+
+Fluxes and structure on the same scale. A flux ratio close to a structure ratio suggests that structure explains it.
+
+## Flux per unit of vegetation
+
+```{r per-unit}
+s <- struct[struct$scheme == main_scheme, ]; f <- flux[match(s$site, flux$site), ]
+pu <- data.frame(
+  "Monsoon GPP per unit grass cover"        = f$monsoon_GPP / s$grass,
+  "Monsoon ET per unit grass cover"         = f$monsoon_ET  / s$grass,
+  "Spring GPP per unit canopy cover"        = f$spring_GPP  / s$canopy,
+  "Spring GPP per tree (g C tree-1 d-1)"    = f$spring_GPP * 1e4 / s$trees_ha,
+  check.names = FALSE)
+pu <- data.frame(t(pu)); names(pu) <- s$site; pu$`SRM / SRG` <- pu$SRM / pu$SRG
+knitr::kable(pu, digits = 2)
+```
+
+Ratio near 1: the flux difference is explained by how much of that vegetation there is. Far from 1: each unit of vegetation behaves differently between sites.
+
+## Does the weighting matter?
+
+```{r sensitivity, fig.width = 9, fig.height = 4}
+key <- c(canopy = "Canopy", grass = "Grass cover", bare = "Bare ground", trees_ha = "Trees per ha", small_ha = "Small trees per ha")
+sr <- do.call(rbind, lapply(names(schemes), function(sc) {
+  a <- struct[struct$scheme == sc & struct$site == "SRM", names(key)]
+  b <- struct[struct$scheme == sc & struct$site == "SRG", names(key)]
+  data.frame(scheme = sc, what = key, ratio = as.numeric(a / b))
+}))
+sr$scheme <- factor(sr$scheme, names(schemes))
+ggplot(sr, aes(scheme, ratio, colour = what, group = what)) + geom_hline(yintercept = 1, linetype = 2) +
+  geom_line() + geom_point(size = 2.5) + scale_y_log10() +
+  labs(x = NULL, y = "US-SRM / US-SRG (log scale)", colour = NULL)
+knitr::kable(reshape(struct[, c("scheme", "site", "n_cells")], idvar = "scheme", timevar = "site", direction = "wide"),
+             col.names = c("Weighting", "SRG cells", "SRM cells"), row.names = FALSE)
+```
+
+Flat lines: the result doesn't depend on how far from the tower you look.

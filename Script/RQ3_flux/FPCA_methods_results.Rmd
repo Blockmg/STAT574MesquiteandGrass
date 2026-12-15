@@ -1,0 +1,465 @@
+---
+title: "FPCA of Flux Tower Seasonal Curves: US-SRG vs US-SRM"
+subtitle: "Methods and Results"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  word_document: default
+  html_document:
+    toc: true
+    number_sections: false
+params:
+  data_dir: ""   # folder with fpca_scores.csv, fpca_eigenfunctions.csv, fpca_varexp.csv ("" = this file's folder)
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", dpi = 150)
+library(ggplot2)
+
+root <- if (nzchar(params$data_dir)) params$data_dir else                 # project root (has the .Rproj)
+  if (requireNamespace("here", quietly = TRUE)) here::here() else normalizePath("../..")
+f <- function(x) file.path(root, x)
+sc  <- read.csv(f("Data/fpca_scores.csv"))
+eig <- read.csv(f("Data/fpca_eigenfunctions.csv"))
+vex <- read.csv(f("Data/fpca_varexp.csv"))
+sc$site <- factor(sc$site)
+
+vars    <- c("GPP", "ET", "NEE_VUT_REF")
+var_lab <- c(GPP = "GPP", ET = "ET", NEE_VUT_REF = "NEE")
+pcs     <- paste0(rep(vars, each = 3), "_PC", 1:3)
+ov      <- subset(sc, yr >= 2008)            # years both towers ran
+n_ov    <- length(unique(ov$yr))
+alpha_b <- 0.05 / 9
+
+# ---- helpers for inline text ----
+pct  <- function(v, k) round(100 * vex$prop[vex$var == v & vex$PC == paste0("PC", k)])
+cum  <- function(v) round(100 * sum(vex$prop[vex$var == v][1:3]))
+fp   <- function(p) ifelse(p < 0.001, "p < 0.001", sprintf("p = %.3f", p))
+f1   <- function(x) sprintf("%+.1f", x)
+nice <- function(p) sub("_PC", " PC", sub("NEE_VUT_REF", "NEE", p))
+
+# ---- statistics ----
+paired <- do.call(rbind, lapply(pcs, function(p) {
+  w <- merge(ov[ov$site == "US-SRM", c("yr", p)], ov[ov$site == "US-SRG", c("yr", p)], by = "yr")
+  d <- w[[2]] - w[[3]]; t <- t.test(d)
+  tr <- cor.test(w$yr, d, method = "spearman", exact = FALSE)
+  data.frame(pc = p, est = mean(d), lo = t$conf.int[1], hi = t$conf.int[2], p = t$p.value,
+             div_rho = unname(tr$estimate), div_p = tr$p.value)
+}))
+models <- do.call(rbind, lapply(pcs, function(p) {
+  m  <- lm(as.formula(paste(p, "~ site * (P_mons + P_cool) + yr:site")), data = ov)
+  ct <- summary(m)$coefficients
+  data.frame(pc = p,
+             int_mons = ct["siteUS-SRM:P_mons", 4], int_cool = ct["siteUS-SRM:P_cool", 4],
+             tr_srg = ct["siteUS-SRG:yr", 1], p_srg = ct["siteUS-SRG:yr", 4],
+             tr_srm = ct["siteUS-SRM:yr", 1], p_srm = ct["siteUS-SRM:yr", 4])
+}))
+rho <- function(p, st, r) cor(ov[[p]][ov$site == st], ov[[r]][ov$site == st],
+                               method = "spearman", use = "complete.obs")
+
+# ---- site-average curves rebuilt from PC1-3 ----
+rebuild <- function(v, st) {
+  e <- eig[eig$var == v, ]
+  m <- colMeans(ov[ov$site == st, paste0(v, "_PC", 1:3)])
+  as.numeric(e$mu + as.matrix(e[, paste0("PC", 1:3)]) %*% m)
+}
+curves <- lapply(setNames(vars, vars), function(v)
+  sapply(c("US-SRG", "US-SRM"), function(st) rebuild(v, st)))
+seas <- function(v, st, d) mean(curves[[v]][d, st])
+spring <- 60:151; monsoon <- 182:273
+
+
+# ---- paired analysis: score level (computed here from fpca_scores.csv) ----
+pw <- merge(sc[sc$site == "US-SRM", ], sc[sc$site == "US-SRG", ], by = "yr", suffixes = c(".srm", ".srg"))
+pw$Pm <- (pw$P_mons.srm + pw$P_mons.srg) / 2; pw$Pm <- pw$Pm - mean(pw$Pm, na.rm = TRUE)
+pw$Pc <- (pw$P_cool.srm + pw$P_cool.srg) / 2; pw$Pc <- pw$Pc - mean(pw$Pc, na.rm = TRUE)
+pw$yc <- pw$yr - mean(pw$yr)
+psm <- do.call(rbind, lapply(pcs, function(p) {
+  pw$d <- pw[[paste0(p, ".srm")]] - pw[[paste0(p, ".srg")]]
+  m <- lm(d ~ Pm + Pc + yc, data = pw); ct <- summary(m)$coefficients
+  data.frame(pc = p, n = nobs(m), gap = ct[1, 1], p_gap = ct[1, 4],
+             b_m = 100 * ct["Pm", 1], p_m = ct["Pm", 4], b_c = 100 * ct["Pc", 1], p_c = ct["Pc", 4],
+             b_y = 10 * ct["yc", 1], p_y = ct["yc", 4])
+}))
+
+# ---- paired analysis: functional level (outputs of paired_fpca.R) ----
+pf_files <- c("Data/paired_fpca_models.csv", "Data/paired_fpca_scores.csv",
+              "Data/paired_fpca_meandiff.csv", "Data/paired_fpca_eigenfunctions.csv")
+has_paired <- all(file.exists(f(pf_files)))
+if (has_paired) {
+  pfm <- read.csv(f(pf_files[1])); pfs <- read.csv(f(pf_files[2]))
+  pmd <- read.csv(f(pf_files[3])); pfe <- read.csv(f(pf_files[4]))
+  n_pair <- length(unique(pfs$yr))
+  # days on which the pointwise 95% CI excludes zero
+  excl <- function(v) { g <- pmd[pmd$var == v, ]; sum(g$hi < 0 | g$lo > 0) }
+  ext  <- function(v, d, fun) { g <- pmd[pmd$var == v & pmd$doy %in% d, ]; i <- if (fun == "min") which.min(g$mean) else which.max(g$mean); g[i, ] }
+  doy_date <- function(d) format(as.Date(d - 1, origin = "2021-01-01"), "%d %b")
+  # the difference-curve PC with the strongest year trend
+  top <- pfm[which.min(pfm$p_yr), ]
+  tops <- pfs[pfs$var == top$var & pfs$pc == top$pc, ]
+  split_yr <- 2017
+  pre  <- mean(tops$score[tops$yr <  split_yr]); post <- mean(tops$score[tops$yr >= split_yr])
+  n_pre_neg  <- sum(tops$score[tops$yr <  split_yr] < 0); n_pre  <- sum(tops$yr <  split_yr)
+  n_post_pos <- sum(tops$score[tops$yr >= split_yr] > 0); n_post <- sum(tops$yr >= split_yr)
+}
+
+sig  <- paired[paired$p < 0.05, ]
+nsig <- paired[paired$p >= 0.05, ]
+```
+
+**Draft status.** Every number in this document is computed from the input CSV files when it is knit. This knit `r if (any(is.na(sc$P_cool))) "uses the corrected November\u2013April rain window (each site's first year has no cool-season rain)" else "appears to use the OLD November\u2013April rain window; rerun fpca_flux.R before finalising"`. The paired functional analysis (Section 3.5, Figs. 8\u201310) `r if (has_paired) "is included" else "is skipped because the paired_fpca_*.csv files were not found; run paired_fpca.R first"`. Text that describes the *shape* of a PC is typed by hand: recheck it whenever the FPCA is refit.
+
+# 2. Methods
+
+## 2.1 Study sites
+
+We used two AmeriFlux eddy-covariance sites on the Santa Rita Experimental Range in southern Arizona: US-SRG and US-SRM. Both are semiarid and get rain in two seasons: summer monsoon storms (July–September) and winter frontal storms (November–April). US-SRG is a semidesert grassland with a low density of large mesquite trees. US-SRM has a high density of small mesquite trees. [Add cover of trees, grass, litter and bare ground for each site.]
+
+## 2.2 Flux and meteorological data
+
+We used the FLUXNET data product (ONEFlux v1.3, release r1) at daily resolution (FLUXMET DD files). Records span `r paste(range(sc$yr[sc$site == "US-SRG"]), collapse = "\u2013")` at US-SRG (`r sum(sc$site == "US-SRG")` years) and `r paste(range(sc$yr[sc$site == "US-SRM"]), collapse = "\u2013")` at US-SRM (`r sum(sc$site == "US-SRM")` years). Missing values (−9999) were treated as absent.
+
+We analysed three fluxes:
+
+- **GPP:** the mean of the night-time and daytime partitioned estimates (GPP_NT_VUT_REF and GPP_DT_VUT_REF), in gC m^−2^ d^−1^.
+- **NEE:** NEE_VUT_REF, in gC m^−2^ d^−1^. Positive values are net release to the atmosphere.
+- **ET:** latent heat flux (LE_F_MDS, W m^−2^) converted to mm d^−1^ with a latent heat of vaporisation of 2.45 MJ kg^−1^ (ET = LE × 0.0353).
+
+Precipitation came from the same FLUXMET files. P_F is tower-measured precipitation, with gaps filled from ERA5 reanalysis downscaled to the site. At US-SRG the daily quality flag (P_F_QC) averaged 0.97, so nearly all of the record is tower-measured. Daily P_F was summed into two seasonal totals per year: monsoon rain (P_mons, July–September) and cool-season rain (P_cool, November of the previous year through April). P_cool was left missing for each site's first year, when the previous November–December was not measured.
+
+## 2.3 Functional principal component analysis
+
+Each site-year was treated as one function of day of year (DOY). Leap days were dropped so every year had 365 days. The few gaps were filled by linear interpolation. Each daily series was then smoothed with a 15-day moving average that wraps from December to January.
+
+For each flux, the `r nrow(sc)` smoothed site-year curves were stacked into a `r nrow(sc)` × 365 matrix. The matrix was centred on the pooled mean curve and decomposed by principal component analysis (R `prcomp`). On a dense daily grid this is equivalent to FPCA. Fitting both sites together gives one shared set of eigenfunctions, so PC scores mean the same thing at both sites.
+
+We kept the first three PCs of each flux. They explain `r cum("GPP")`% of the variance for GPP, `r cum("ET")`% for ET and `r cum("NEE_VUT_REF")`% for NEE. We read each PC by plotting the mean curve plus and minus two standard deviations of its scores (Fig. 1). A positive score adds the eigenfunction to the mean curve.
+
+Site-average seasonal curves were rebuilt as the pooled mean plus the sum, over PCs 1–3, of each site's mean score times the eigenfunction (Fig. 2). To show the full record, we plotted each site's scores by year, with the yearly gap between sites for the shared years (Fig. 6). We also mapped the daily gap between sites by day of year and year (Fig. 7).
+
+## 2.4 Statistical analysis
+
+Site comparisons used the `r n_ov` years both towers ran (`r paste(range(ov$yr), collapse = "\u2013")`). For each of the nine PC scores we tested:
+
+1. **Site difference:** a paired t-test on the yearly difference (US-SRM minus US-SRG).
+2. **Rain sensitivity:** a linear model, score ~ site × (P_mons + P_cool) + site:year. The site × rain interactions test whether the sites respond to rain differently.
+3. **Within-site trends:** the site:year terms from the same model, i.e. trends after accounting for seasonal rain.
+4. **Divergence:** Spearman correlation of the yearly site difference with year.
+
+We also report Spearman correlations of scores with seasonal rain at each site. Because each test runs across nine PCs, we treat p < `r round(alpha_b, 4)` (0.05 / 9, Bonferroni) as robust and `r round(alpha_b, 4)` ≤ p < 0.05 as suggestive. Analyses used R `r paste(R.version$major, R.version$minor, sep = ".")`; figures used ggplot2.
+
+## 2.5 Paired analysis of the gap between sites
+
+Both towers experience nearly the same weather each year, so we also analysed the yearly difference between sites directly. Pairing by year removes the weather the two sites share.
+
+**Score level.** For each pooled PC, the yearly difference in scores (US-SRM minus US-SRG) was regressed on monsoon rain, cool-season rain and year: gap ~ P_mons + P_cool + year. Rain was the mean of the two towers. Rain and year were centred, so the intercept is the average gap in an average year.
+
+**Functional level.** For each shared year we computed the daily difference curve (US-SRM minus US-SRG) from the smoothed daily series of each flux. We then:
+
+1. Estimated the mean difference curve with a pointwise 95% confidence interval from the t distribution (a functional paired t-test). Days where the interval excludes zero are days the sites reliably differ. The interval is not adjusted for testing across 365 days.
+2. Ran FPCA on the difference curves, centred on the mean gap, to find the main ways the gap varies from year to year.
+3. Regressed each difference-curve PC score on monsoon rain, cool-season rain and year, as above.
+
+## 2.6 Data availability and attribution
+
+The FLUXNET data are licensed CC-BY-4.0. That licence requires the following:
+
+- **Site citations** in the reference list: US-SRG [citation, DOI] and US-SRM [citation, DOI].
+- **Acknowledgment text:** "FLUXNET data products were produced and harmonized by eddy covariance regional networks and data processing centers, including AmeriFlux, ChinaFlux, European Fluxes Database, ICOS, JapanFlux, KoFlux, OzFlux, SAEON, and TERN. These products also include a modified version of ERA5 hourly data provided by the Copernicus Climate Change Service. Funding for the AmeriFlux data service was provided by the U.S. Department of Energy Office of Science."
+- **Data availability statement:** "The FLUXNET data products used in this work were downloaded from [the AmeriFlux data portal] on [DD Month YYYY]."
+
+The licence also recommends citing Pastorello et al. (2020), *Sci. Data* 7, 225, https://doi.org/10.1038/s41597-020-0534-3.
+
+# 3. Results
+
+The two sites differ in the shape of their seasonal carbon and water cycles in every season. Those differences are stable across `r paste(range(ov$yr), collapse = "\u2013")` and are not explained by rainfall. Both sites respond to year-to-year rain in the same way. The high-density, small-tree site (US-SRM) had lower GPP and ET than the lower-density grassland (US-SRG) in both spring and the monsoon.
+
+## 3.1 Main modes of seasonal variation
+
+The first PC of each flux describes how large the monsoon season is. PCs 2 and 3 describe timing, especially how spring activity compares with early-monsoon activity (Fig. 1; Table 1).
+
+```{r table1}
+meaning <- c(
+  GPP_PC1 = "Weaker monsoon GPP, July\u2013October",
+  GPP_PC2 = "Less spring and early-July GPP; more late August\u2013September GPP",
+  GPP_PC3 = "More April GPP; less early-July GPP",
+  ET_PC1  = "Weaker monsoon ET, July\u2013October",
+  ET_PC2  = "Less January\u2013June ET, mostly in spring; slightly more late-season ET",
+  ET_PC3  = "Later monsoon onset: less early-July ET, more September\u2013October ET",
+  NEE_VUT_REF_PC1 = "Less net CO2 uptake in the monsoon",
+  NEE_VUT_REF_PC2 = "More spring uptake, a larger early-July CO2 release, more August\u2013September uptake",
+  NEE_VUT_REF_PC3 = "Less spring uptake and a larger early-July CO2 release")
+rain_of <- c(GPP_PC1 = "P_mons", GPP_PC2 = "P_mons", GPP_PC3 = "P_cool",
+             ET_PC1 = "P_mons", ET_PC2 = "P_cool", ET_PC3 = "P_cool",
+             NEE_VUT_REF_PC1 = "P_mons", NEE_VUT_REF_PC2 = "P_cool", NEE_VUT_REF_PC3 = "P_cool")
+t1 <- data.frame(
+  PC = nice(pcs),
+  Variance = paste0(sapply(pcs, function(p) pct(sub("_PC.*", "", p), as.integer(sub(".*PC", "", p)))), "%"),
+  meaning = meaning[pcs],
+  rain = sapply(pcs, function(p) sprintf("%s: %+.2f / %+.2f",
+      ifelse(rain_of[p] == "P_mons", "Jul\u2013Sep", "Nov\u2013Apr"),
+      rho(p, "US-SRG", rain_of[p]), rho(p, "US-SRM", rain_of[p]))),
+  check.names = FALSE, row.names = NULL)
+names(t1) <- c("PC", "Variance", "A positive score means", "Rain correlation (\u03c1, SRG / SRM)")
+knitr::kable(t1, caption = sprintf("**Table 1.** Pooled FPCA modes. \u03c1 is the Spearman correlation of scores with seasonal rain at each site, %s.", paste(range(ov$yr), collapse = "\u2013")))
+```
+
+The "positive score" descriptions come from the eigenfunction plots (Fig. 1). They do not depend on the rain window, but check them if the FPCA is refit.
+
+## 3.2 Differences between sites
+
+In the same years, `r nrow(sig)` of the nine PCs differed between sites at p < 0.05 (Fig. 3; US-SRM minus US-SRG):
+
+```{r sigdiffs, results = "asis"}
+s <- sig[order(sig$p), ]
+cat(paste0("- ", nice(s$pc), ": ", f1(s$est), " (", fp(s$p), ")", collapse = "\n"), "\n")
+```
+
+The other `r nrow(nsig)` differences were not significant (|difference| ≤ `r sprintf("%.1f", max(abs(nsig$est)))`, p ≥ `r sprintf("%.2f", min(nsig$p))`).
+
+Physically, the high-density site (US-SRM) has a weaker monsoon peak, less spring activity and a larger CO~2~ release when the monsoon starts (Fig. 2). Average curves rebuilt from the scores give:
+
+```{r table2}
+pk_release <- function(st) max(curves$NEE_VUT_REF[150:200, st])
+t2 <- data.frame(
+  season = c("Spring GPP, Mar\u2013May (gC m\u207b\u00b2 d\u207b\u00b9)", "Spring ET, Mar\u2013May (mm d\u207b\u00b9)",
+                        "Spring NEE, Mar\u2013May (gC m\u207b\u00b2 d\u207b\u00b9)", "Monsoon GPP, Jul\u2013Sep (gC m\u207b\u00b2 d\u207b\u00b9)",
+                        "Monsoon ET, Jul\u2013Sep (mm d\u207b\u00b9)", "Peak daily GPP (gC m\u207b\u00b2 d\u207b\u00b9)",
+                        "Early-July NEE release peak (gC m\u207b\u00b2 d\u207b\u00b9)"),
+  srg = c(seas("GPP", "US-SRG", spring), seas("ET", "US-SRG", spring), seas("NEE_VUT_REF", "US-SRG", spring),
+               seas("GPP", "US-SRG", monsoon), seas("ET", "US-SRG", monsoon),
+               max(curves$GPP[, "US-SRG"]), pk_release("US-SRG")),
+  srm = c(seas("GPP", "US-SRM", spring), seas("ET", "US-SRM", spring), seas("NEE_VUT_REF", "US-SRM", spring),
+               seas("GPP", "US-SRM", monsoon), seas("ET", "US-SRM", monsoon),
+               max(curves$GPP[, "US-SRM"]), pk_release("US-SRM")),
+  check.names = FALSE)
+names(t2) <- c("Season and flux", "US-SRG", "US-SRM")
+knitr::kable(t2, digits = 2, caption = "**Table 2.** Seasonal means from site-average curves rebuilt from PCs 1\u20133 (2008\u20132025). Negative NEE = net uptake.")
+```
+
+These are approximations from three PCs, not measured seasonal means.
+
+## 3.3 Response to rainfall
+
+The sites respond to rain in the same way. Monsoon-season PCs tracked July–September rain almost identically at both sites (Table 1). The smallest p-value among the 18 site × rain interaction terms was `r sprintf("%.2f", min(c(models$int_mons, models$int_cool)))`, so none was significant. The gaps between sites therefore act as fixed offsets: the same rain produces a different seasonal curve at each site, but a wet year raises both curves by a similar amount (Fig. 4).
+
+## 3.4 Changes over time
+
+```{r trendtext, include = FALSE}
+srg_sig <- models[models$p_srg < 0.06, ]; srg_sig <- srg_sig[order(srg_sig$p_srg), ]
+```
+
+No yearly site difference trended significantly with year at p < 0.05 unless listed here: `r if (any(paired$div_p < 0.05)) paste(nice(paired$pc[paired$div_p < 0.05]), collapse = ", ") else "none"`. The largest divergence was |ρ| = `r sprintf("%.2f", max(abs(paired$div_rho)))` (smallest p = `r sprintf("%.2f", min(paired$div_p))`).
+
+After removing rainfall effects, US-SRG showed these trends (p < 0.06; Fig. 5):
+
+```{r srgtrends, results = "asis"}
+if (nrow(srg_sig)) {
+  cat(paste0("- **", nice(srg_sig$pc), "**: ", ifelse(srg_sig$tr_srg > 0, "increasing", "decreasing"),
+             " (", fp(srg_sig$p_srg), ")", collapse = "\n"), "\n")
+} else cat("- None.\n")
+```
+
+US-SRM's smallest rain-adjusted trend p-value was `r sprintf("%.2f", min(models$p_srm))`.
+
+Over the full record (Fig. 6), compare each site's trend lines with the trend in the yearly gap. The daily gap (Fig. 7) shows in which part of the season, and in which years, the sites differ most.
+
+## 3.5 Paired analysis of the gap between sites
+
+**Score level.** The yearly score gaps (Table 3) confirm the site differences in Section 3.2. Effects of rain or year on a gap at p < 0.05:
+
+```{r pairedsig, results = "asis"}
+eff <- rbind(
+  data.frame(pc = psm$pc, term = "Jul\u2013Sep rain", b = psm$b_m, unit = "per 100 mm", p = psm$p_m),
+  data.frame(pc = psm$pc, term = "Nov\u2013Apr rain", b = psm$b_c, unit = "per 100 mm", p = psm$p_c),
+  data.frame(pc = psm$pc, term = "year", b = psm$b_y, unit = "per decade", p = psm$p_y))
+eff <- eff[eff$p < 0.05, ]; eff <- eff[order(eff$p), ]
+if (nrow(eff)) cat(paste0("- ", nice(eff$pc), " gap vs ", eff$term, ": ", f1(eff$b), " ", eff$unit, " (", fp(eff$p), ")", collapse = "\n"), "\n") else cat("- None.\n")
+```
+
+`r if (nrow(eff) && any(eff$p < alpha_b)) paste0("Effects with p < ", round(alpha_b, 4), " pass the Bonferroni threshold; treat the rest as suggestive.") else paste0("None passes the Bonferroni threshold (p < ", round(alpha_b, 4), "), so treat them as suggestive.")`
+
+```{r table3}
+t3 <- data.frame(PC = nice(psm$pc), n = psm$n, gap = sprintf("%+.2f", psm$gap), p_gap = fp(psm$p_gap),
+                 mons = sprintf("%+.2f (%s)", psm$b_m, fp(psm$p_m)), cool = sprintf("%+.2f (%s)", psm$b_c, fp(psm$p_c)),
+                 yr = sprintf("%+.2f (%s)", psm$b_y, fp(psm$p_y)))
+names(t3) <- c("PC", "n", "Mean gap", "p (gap)", "Jul\u2013Sep rain, per 100 mm", "Nov\u2013Apr rain, per 100 mm", "Year, per decade")
+knitr::kable(t3, caption = "**Table 3.** Paired score models: yearly gap (US-SRM minus US-SRG) ~ rain + year.")
+```
+
+```{r paired-text, include = FALSE}
+if (has_paired) {
+  g_sp <- ext("GPP", 60:151, "min"); g_mo <- ext("GPP", 182:273, "min")
+  e_sp <- ext("ET", 60:151, "min");  n_sp <- ext("NEE_VUT_REF", 32:151, "max")
+}
+```
+
+`r if (has_paired) paste0("**Where in the year the sites differ.** Over ", n_pair, " paired years, US-SRM had lower GPP than US-SRG on most days (Fig. 8). The pointwise 95% interval excluded zero on ", excl("GPP"), " of 365 days. There were two dips. The spring dip was about ", sprintf("%.1f", g_sp$mean), " gC m\u207b\u00b2 d\u207b\u00b9 around ", doy_date(g_sp$doy), ". The monsoon dip was about ", sprintf("%.1f", g_mo$mean), " around ", doy_date(g_mo$doy), ". ET was lower at US-SRM on ", excl("ET"), " days, with a spring dip of about ", sprintf("%.2f", e_sp$mean), " mm d\u207b\u00b9 around ", doy_date(e_sp$doy), ". The spring ET gap was more consistent between years than the monsoon gap. For NEE, the interval excluded zero on ", excl("NEE_VUT_REF"), " days, mainly in late winter and spring. US-SRM took up less carbon then, by up to about ", sprintf("%.1f", n_sp$mean), " gC m\u207b\u00b2 d\u207b\u00b9 around ", doy_date(n_sp$doy), ". In the monsoon the NEE interval included zero, so the sites did not reliably differ in net uptake even though their GPP did.") else "*Paired functional results skipped: run paired_fpca.R and place its CSV outputs next to this file.*"`
+
+`r if (has_paired) paste0("**How the gap varies between years.** FPCA of the difference curves (Fig. 9) gave modes that differ from the pooled modes because they are fit to the gap itself. The strongest year trend was in ", var_lab[top$var], " difference PC", top$pc, " (", round(100 * top$var_expl), "% of variance): ", f1(top$b_yr_per_decade), " per decade (", fp(top$p_yr), "; Fig. 10). It looks like a step more than a steady trend. ", n_pre_neg, " of ", n_pre, " years before ", split_yr, " had negative scores (mean ", sprintf("%+.1f", pre), "), and ", n_post_pos, " of ", n_post, " years from ", split_yr, " on had positive scores (mean ", sprintf("%+.1f", post), ").") else ""`
+
+`r if (has_paired && top$var == "GPP" && top$pc == 3) "In the eigenfunction plot, a high GPP difference-PC3 score means US-SRM falls further behind US-SRG in April, and somewhat further in late July and autumn. A low score means the spring gap nearly disappears. So the spring productivity gap between the sites widened after about 2017. In the pooled analysis it was US-SRG's spring-related score (GPP PC3) that trended upward, while US-SRM's did not. The change therefore comes mainly from the grassland gaining spring activity, not from the dense site losing it. Before attributing this to vegetation, rule out changes at either tower around 2016\u20132017: sensors, tower position, the area the tower measures, fire or grazing." else ""`
+
+`r if (has_paired) { fx <- pfm[pfm$p_mons < 0.05 | pfm$p_cool < 0.05, ]; if (nrow(fx)) paste0("Rain also changed the shape of the gap: ", paste0(var_lab[fx$var], " difference PC", fx$pc, " (Jul\u2013Sep rain ", sprintf("%+.1f", fx$b_mons_per100mm), " per 100 mm, ", fp(fx$p_mons), "; Nov\u2013Apr rain ", sprintf("%+.1f", fx$b_cool_per100mm), " per 100 mm, ", fp(fx$p_cool), ")", collapse = "; "), ". ", if (any(fx$var == "GPP" & fx$pc == 2)) "For GPP difference PC2, a lower score means a much deeper late-July deficit at US-SRM, so in wetter years the grassland outperforms the dense site by more at the monsoon peak. " else "", "None of these rain effects passes the Bonferroni threshold.") else "No difference-curve PC was related to rain at p < 0.05." } else ""`
+
+# Figures
+
+```{r fig-setup}
+site_col <- c("US-SRG" = "#d9822b", "US-SRM" = "#1f6fb4", "SRM - SRG" = "grey20")
+var_unit <- c(GPP = "GPP (gC m-2 d-1)", ET = "ET (mm d-1)", NEE_VUT_REF = "NEE (gC m-2 d-1)")
+theme_set(theme_bw(base_size = 10) + theme(panel.grid.minor = element_blank(),
+                                           strip.background = element_rect(fill = "grey95")))
+mb <- c(1, 91, 182, 274); ml <- c("Jan", "Apr", "Jul", "Oct")
+```
+
+**Figure 1. Main modes of seasonal variation (pooled FPCA).** Rows are fluxes and columns are PCs 1–3. Black: pooled mean. Red and blue dashed: the mean plus and minus 2 SD of that PC's scores.
+
+```{r fig1, fig.width = 10, fig.height = 8}
+d <- do.call(rbind, lapply(vars, function(v) { e <- eig[eig$var == v, ]
+  do.call(rbind, lapply(1:3, function(k) { s <- sd(sc[[paste0(v, "_PC", k)]]); ph <- e[[paste0("PC", k)]]
+    rbind(data.frame(var = v, pc = paste0("PC", k), doy = e$doy, y = e$mu, curve = "Mean"),
+          data.frame(var = v, pc = paste0("PC", k), doy = e$doy, y = e$mu + 2 * s * ph, curve = "+2 SD score"),
+          data.frame(var = v, pc = paste0("PC", k), doy = e$doy, y = e$mu - 2 * s * ph, curve = "-2 SD score")) })) }))
+d$var <- factor(var_unit[d$var], var_unit)
+lab <- vex; lab$var <- factor(var_unit[lab$var], var_unit); lab$pc <- lab$PC
+lab$txt <- sprintf("%.0f%% var.", 100 * lab$prop)
+ggplot(d, aes(doy, y, colour = curve, linetype = curve)) + geom_line(linewidth = .6) +
+  geom_text(data = lab, aes(x = 20, y = Inf, label = txt), inherit.aes = FALSE, hjust = 0, vjust = 1.5, size = 3) +
+  facet_grid(var ~ pc, scales = "free_y") +
+  scale_colour_manual(values = c("Mean" = "black", "+2 SD score" = "#c0392b", "-2 SD score" = "#2471a3")) +
+  scale_linetype_manual(values = c("Mean" = 1, "+2 SD score" = 1, "-2 SD score" = 2)) +
+  scale_x_continuous(breaks = mb, labels = ml) +
+  labs(x = NULL, y = NULL, colour = NULL, linetype = NULL) + theme(legend.position = "bottom")
+```
+
+**Figure 2. Average seasonal curve at each site, 2008–2025,** rebuilt from the pooled mean and each site's mean PC1–PC3 scores.
+
+```{r fig2, fig.width = 7, fig.height = 7.5}
+d <- do.call(rbind, lapply(vars, function(v) rbind(
+  data.frame(var = v, site = "US-SRG", doy = 1:365, y = curves[[v]][, "US-SRG"]),
+  data.frame(var = v, site = "US-SRM", doy = 1:365, y = curves[[v]][, "US-SRM"]))))
+d$var <- factor(var_unit[d$var], var_unit)
+ggplot(d, aes(doy, y, colour = site)) + geom_line(linewidth = .9) +
+  facet_wrap(~ var, ncol = 1, scales = "free_y") + scale_colour_manual(values = site_col) +
+  scale_x_continuous(breaks = mb, labels = ml) + labs(x = NULL, y = NULL, colour = NULL) +
+  theme(legend.position = "top")
+```
+
+**Figure 3. Site differences in PC scores in the same years.** Points: mean paired difference (US-SRM minus US-SRG). Bars: 95% confidence intervals. Dark: Bonferroni-significant. Light: p < 0.05. Grey: not significant.
+
+```{r fig3, fig.width = 7, fig.height = 6.5}
+d <- paired; d$var <- factor(var_lab[sub("_PC.*", "", d$pc)], var_lab)
+d$PC <- factor(sub(".*_", "", d$pc), paste0("PC", 3:1))
+d$sig <- ifelse(d$p < alpha_b, "Bonferroni", ifelse(d$p < 0.05, "p < 0.05", "n.s."))
+ggplot(d, aes(est, PC, colour = sig)) + geom_vline(xintercept = 0, colour = "grey50") +
+  geom_pointrange(aes(xmin = lo, xmax = hi)) + facet_wrap(~ var, ncol = 1) +
+  scale_colour_manual(values = c("Bonferroni" = "#1f3b73", "p < 0.05" = "#5d8fc9", "n.s." = "grey60")) +
+  labs(x = "Mean paired difference in PC score, US-SRM minus US-SRG (95% CI)", y = NULL, colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+**Figure 4. PC scores against seasonal rainfall,** with a least-squares line for each site. Similar slopes with different intercepts mean the sites respond to rain alike but sit at different baselines.
+
+```{r fig4, fig.width = 9, fig.height = 6.5}
+pr <- data.frame(pc = c("GPP_PC1", "ET_PC1", "ET_PC2", "GPP_PC3"), rain = c("P_mons", "P_mons", "P_cool", "P_cool"))
+rl <- c(P_mons = "Jul\u2013Sep precipitation", P_cool = "Nov\u2013Apr precipitation")
+d <- do.call(rbind, lapply(seq_len(nrow(pr)), function(i)
+  data.frame(panel = paste(nice(pr$pc[i]), "vs", rl[pr$rain[i]]), site = ov$site,
+             x = ov[[pr$rain[i]]], y = ov[[pr$pc[i]]])))
+d$panel <- factor(d$panel, unique(d$panel))
+ggplot(d[!is.na(d$x), ], aes(x, y, colour = site)) + geom_point(size = 2) +
+  geom_smooth(method = "lm", se = FALSE, formula = y ~ x) + facet_wrap(~ panel, scales = "free") +
+  scale_colour_manual(values = site_col) + labs(x = "Seasonal precipitation (mm)", y = "PC score", colour = NULL) +
+  theme(legend.position = "top")
+```
+
+**Figure 5. Trends remaining after accounting for seasonal rainfall.** Residuals from score ~ site × (P_mons + P_cool), with a linear trend and 95% band for each site.
+
+```{r fig5, fig.width = 7, fig.height = 7}
+sel <- c("GPP_PC3", "NEE_VUT_REF_PC1", "ET_PC2")
+d <- do.call(rbind, lapply(sel, function(p) {
+  m <- lm(as.formula(paste(p, "~ site * (P_mons + P_cool)")), data = ov, na.action = na.exclude)
+  data.frame(pc = nice(p), site = ov$site, yr = ov$yr, res = resid(m)) }))
+d$pc <- factor(d$pc, nice(sel))
+ggplot(d[!is.na(d$res), ], aes(yr, res, colour = site)) + geom_hline(yintercept = 0, colour = "grey60") +
+  geom_point(size = 1.8) + geom_line(alpha = .4) +
+  geom_smooth(method = "lm", formula = y ~ x, alpha = .12) +
+  facet_wrap(~ pc, ncol = 1, scales = "free_y") + scale_colour_manual(values = site_col) +
+  labs(x = NULL, y = "Score after removing rainfall effects", colour = NULL) + theme(legend.position = "top")
+```
+
+**Figure 6. PC scores over the full record and the yearly gap between sites.** "Scores" rows: each site's scores by year. "Gap" rows: US-SRM minus US-SRG for the shared years. Lines: linear trend with 95% band.
+
+```{r fig6, fig.width = 10, fig.height = 10}
+long <- do.call(rbind, lapply(pcs, function(p) data.frame(pc = p, site = sc$site, yr = sc$yr, score = sc[[p]])))
+gap  <- do.call(rbind, lapply(pcs, function(p) {
+  m <- merge(long[long$pc == p & long$site == "US-SRM", c("yr", "score")],
+             long[long$pc == p & long$site == "US-SRG", c("yr", "score")], by = "yr")
+  data.frame(pc = p, site = "SRM - SRG", yr = m$yr, score = m$score.x - m$score.y) }))
+d <- rbind(long, gap)
+d$var <- factor(var_lab[sub("_PC.*", "", d$pc)], var_lab); d$PC <- sub(".*_", "", d$pc)
+d$panel <- factor(ifelse(d$site == "SRM - SRG", "Gap", "Scores"), c("Scores", "Gap"))
+d$row <- interaction(d$var, d$panel, sep = ": ", lex.order = TRUE)
+ggplot(d, aes(yr, score, colour = site)) + geom_hline(yintercept = 0, colour = "grey70") +
+  geom_line(alpha = .5) + geom_point(size = 1.2) +
+  geom_smooth(method = "lm", formula = y ~ x, alpha = .12, linewidth = .7) +
+  facet_grid(row ~ PC, scales = "free_y") + scale_colour_manual(values = site_col) +
+  labs(x = NULL, y = "PC score", colour = NULL) +
+  theme(legend.position = "top", strip.text.y = element_text(angle = 0))
+```
+
+**Figure 7. Daily gap between sites, by day of year and year** (US-SRM minus US-SRG, rebuilt from PCs 1–3). Red: lower at US-SRM. Blue: higher at US-SRM. For NEE, blue means less uptake or more release at US-SRM.
+
+```{r fig7, fig.width = 8, fig.height = 3}
+yrs <- sort(intersect(sc$yr[sc$site == "US-SRG"], sc$yr[sc$site == "US-SRM"]))
+for (v in vars) {
+  e <- eig[eig$var == v, ]; P <- as.matrix(e[, paste0("PC", 1:3)])
+  d <- do.call(rbind, lapply(yrs, function(y) {
+    r <- function(st) e$mu + P %*% unlist(sc[sc$site == st & sc$yr == y, paste0(v, "_PC", 1:3)])
+    data.frame(yr = y, doy = e$doy, diff = as.numeric(r("US-SRM") - r("US-SRG"))) }))
+  L <- max(abs(quantile(d$diff, c(.01, .99))))
+  print(ggplot(d, aes(doy, yr, fill = pmax(pmin(diff, L), -L))) + geom_raster() +
+    scale_fill_gradient2(low = "#b2182b", mid = "white", high = "#2166ac", limits = c(-L, L), name = "SRM - SRG") +
+    scale_x_continuous(breaks = mb, labels = ml, expand = c(0, 0)) +
+    scale_y_continuous(breaks = seq(min(yrs), max(yrs), 2), expand = c(0, 0)) +
+    labs(x = NULL, y = NULL, subtitle = var_unit[v]))
+}
+```
+
+**Figure 8. Mean daily gap between sites (US-SRM minus US-SRG), with a pointwise 95% confidence interval,** paired by year. Days where the band excludes zero are days the sites reliably differ.
+
+```{r fig8, fig.width = 7, fig.height = 7, eval = has_paired}
+d <- pmd; d$var <- factor(var_unit[d$var], var_unit)
+ggplot(d, aes(doy, mean)) + geom_hline(yintercept = 0, colour = "grey50") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "#1f6fb4", alpha = .25) + geom_line(colour = "#1f3b73") +
+  facet_wrap(~ var, ncol = 1, scales = "free_y") + scale_x_continuous(breaks = mb, labels = ml) +
+  labs(x = NULL, y = "US-SRM minus US-SRG")
+```
+
+**Figure 9. How the gap varies from year to year (FPCA of the difference curves).** Black: mean gap. Red and blue dashed: mean gap plus and minus 2 SD of that PC's scores.
+
+```{r fig9, fig.width = 10, fig.height = 8, eval = has_paired}
+d <- rbind(
+  data.frame(pfe[, c("var", "pc", "doy")], y = pfe$mean_gap, curve = "Mean gap"),
+  data.frame(pfe[, c("var", "pc", "doy")], y = pfe$mean_gap + 2 * pfe$score_sd * pfe$phi, curve = "+2 SD"),
+  data.frame(pfe[, c("var", "pc", "doy")], y = pfe$mean_gap - 2 * pfe$score_sd * pfe$phi, curve = "-2 SD"))
+d$var <- factor(var_unit[d$var], var_unit); d$pc <- paste0("PC", d$pc)
+lb <- unique(pfe[, c("var", "pc", "var_expl")]); lb$var <- factor(var_unit[lb$var], var_unit)
+lb$pc <- paste0("PC", lb$pc); lb$txt <- sprintf("%.0f%% var.", 100 * lb$var_expl)
+ggplot(d, aes(doy, y, colour = curve, linetype = curve)) + geom_hline(yintercept = 0, colour = "grey70") +
+  geom_line() + geom_text(data = lb, aes(x = 15, y = Inf, label = txt), inherit.aes = FALSE, hjust = 0, vjust = 1.5, size = 3) +
+  facet_grid(var ~ pc, scales = "free_y") +
+  scale_colour_manual(values = c("Mean gap" = "black", "+2 SD" = "#c0392b", "-2 SD" = "#2471a3")) +
+  scale_linetype_manual(values = c("Mean gap" = 1, "+2 SD" = 1, "-2 SD" = 2)) +
+  scale_x_continuous(breaks = mb, labels = ml) + labs(x = NULL, y = NULL, colour = NULL, linetype = NULL) +
+  theme(legend.position = "bottom")
+```
+
+**Figure 10. Scores of the difference-curve PC with the strongest year trend, by year.** Positive scores mean the gap looks like the red curve for that PC in Fig. 9.
+
+```{r fig10, fig.width = 7, fig.height = 3, eval = has_paired}
+ggplot(tops, aes(yr, score, fill = yr >= split_yr)) + geom_col() + geom_hline(yintercept = 0) +
+  scale_fill_manual(values = c("FALSE" = "grey60", "TRUE" = "#1f6fb4"), guide = "none") +
+  labs(x = NULL, y = "Score", subtitle = paste0(var_lab[top$var], " difference PC", top$pc,
+       " (", round(100 * top$var_expl), "% of variance); blue = ", split_yr, " onward"))
+```
