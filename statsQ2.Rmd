@@ -1,0 +1,127 @@
+---
+title: "Question 2"
+author: "Group 2"
+date: "2026-11-30"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r}
+library(terra)
+
+SRG30 <- rast("SRG_grid_30m.tif")
+SRM30 <- rast("SRM_grid_30m.tif")
+
+plot(SRG30)
+plot(SRM30)
+```
+
+
+
+```{r}
+library(spmodel)
+library(sf)
+
+```
+
+```{r}
+SRG30_sf <- SRG30 |>
+  as.polygons(dissolve = FALSE) |>
+  st_as_sf()
+
+SRG30_sf$prop_grass <- SRG30_sf$pct_grass/ (SRG30_sf$pct_grass + SRG30_sf$pct_bare)
+
+plot(SRG30_sf)
+
+SRM30_sf <- SRM30 |>
+  as.polygons(dissolve = FALSE) |>
+  st_as_sf()
+
+SRM30_sf$prop_grass <- SRM30_sf$pct_grass/ (SRM30_sf$pct_grass + SRM30_sf$pct_bare)
+
+
+plot(SRM30_sf["tree_count"], main="SRM tree count by 30 m square")
+plot(SRM30_sf["prop_grass"], main="SRM grass proportion by 30 m square")
+plot(SRM30_sf["twi_mean"], main="SRM Topographic Wetness Index by 30 m square")
+
+plot(SRG30_sf["tree_count"], main = "SRG tree count by 30 m square")
+plot(SRG30_sf["prop_grass"], main="SRG grass proportion by 30 m square")
+plot(SRG30_sf["twi_mean"], main = "SRG Topographic Wetness Index by 30 m square")
+
+```
+```{r}
+SRG30_sf$site <- "SRG"
+SRM30_sf$site <- "SRM"
+
+combined30_sf <- rbind(SRG30_sf,SRM30_sf)
+
+```
+
+```{r}
+#Combined dataset with grass proportion as outcome
+CAR_fit <- spgautor(prop_grass ~ tree_count + twi_mean, partition_factor = ~ site, family = beta,
+data = combined30_sf, spcov_type = "car")
+summary(CAR_fit)
+
+SAR_fit <- spgautor(prop_grass ~ tree_count + twi_mean, partition_factor = ~ site, family = beta,
+data = combined30_sf, spcov_type = "sar")
+summary(SAR_fit)
+
+glm_fit <- spgautor(prop_grass ~ tree_count + twi_mean, partition_factor = ~ site, family = beta,
+data = combined30_sf, spcov_type = "none")
+summary(glm_fit)
+```
+
+
+```{r}
+AIC(glm_fit, SAR_fit, CAR_fit)
+
+t(sapply(list("glm" = glm_fit, "SAR" = SAR_fit, "CAR" = CAR_fit), loocv))
+```
+
+
+```{r}
+ggplot(data = combined30_sf, aes(x = tree_count, y = prop_grass, colour = site))+
+  geom_point() + geom_smooth(method = lm)+
+  xlab("Gridcell tree count") + ylab("Proportion of grass cover")+  labs(color = "Site") +
+  theme(axis.title = element_text(size = 15),  # Increases x and y labels
+        axis.text = element_text(size = 12),   # Increases axis tick numbers
+        plot.title = element_text(size = 15),   # Increases main title
+        legend.text = element_text(size = 20,margin = margin(0,0,0,15)),
+        legend.title = element_text(size=20,margin = margin(0,0,15,15)),
+        plot.margin = margin(10, 10, 10, 10, "pt"),
+        axis.title.x = element_text(margin = margin(10,0,0,0)), 
+        axis.title.y = element_text(margin = margin(0,10,0,10))) + scale_color_manual(values = c("SRG" = "purple", "SRM" = "darkgreen"))
+ggsave("RQ2_trees.png", width = 9, height = 6, dpi = 300)
+
+ggplot(data = combined30_sf, aes(x = twi_mean, y = prop_grass, colour = site))+
+  geom_point() + geom_smooth(method = lm) +
+  xlab("TWI Mean") + ylab("Proportion of grass cover")+  labs(color = "Site") +
+  theme(axis.title = element_text(size = 15),  # Increases x and y labels
+        axis.text = element_text(size = 12),   # Increases axis tick numbers
+        plot.title = element_text(size = 15),   # Increases main title
+        legend.text = element_text(size = 20,margin = margin(0,0,0,15)),
+        legend.title = element_text(size=20,margin = margin(0,0,15,15)),
+        plot.margin = margin(10, 10, 10, 10, "pt"),
+        axis.title.x = element_text(margin = margin(10,0,0,0)), 
+        axis.title.y = element_text(margin = margin(0,10,0,10)))+ scale_color_manual(values = c("SRG" = "purple", "SRM" = "darkgreen"))
+ggsave("RQ2_twi.png", width = 9, height = 6, dpi = 300)
+
+```
+
+
+```{r}
+#Separate site models
+SRG_CAR <- spgautor(prop_grass ~ tree_count + twi_mean, family = beta,
+data = SRG30_sf, spcov_type = "car")
+summary(SRG_CAR)
+
+SRM_CAR <- spgautor(prop_grass ~ tree_count + twi_mean,family = beta,
+data = SRM30_sf, spcov_type = "car")
+summary(SRM_CAR)
+
+```
